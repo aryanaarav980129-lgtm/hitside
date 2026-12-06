@@ -60,11 +60,11 @@ from telethon.tl.types import (
 # ==============================================================================
 # CONFIGURATION & CONSTANTS
 # ==============================================================================
-BOT_TOKEN = "9090739705:AAHJYGEay8k5l279sxx-aCQjwSBuKr89IPM"
+BOT_TOKEN = "9277883261:AAEJj031SB1ffXLxnvQDokduHVyVIcy68Go"
 API_ID = 23321267
 API_HASH = "2f0137b0b6edfff9cc862fd2226a8e9d"
 
-ADMIN_IDS = {5258077200, 6325824692}
+ADMIN_IDS = {5258077200}
 PRIMARY_ADMIN_ID = 5258077200
 
 REQUIRED_CHANNEL = "@nsww9"
@@ -7209,17 +7209,132 @@ async def adm_add_sf_account(message: Message, state: FSMContext) -> None:
     if message.from_user.id not in ADMIN_IDS:
         return
     await state.set_state(AdminStates.waiting_sf_phone)
-    await message.answer("📱 Please send the account <b>Phone Number</b> (e.g., <code>+1234567890</code>):")
+    await message.answer(
+        "📱 <b>Add S/F Stock Account</b>\n\n"
+        "Send the account <b>Phone Number</b> (e.g., <code>+1234567890</code>), "
+        "<b>String Session</b>, or upload a <b>.session</b> or <b>.zip</b> file (Telethon / Pyrogram / tdata):"
+    )
 
 
 @router.message(AdminStates.waiting_sf_phone)
-async def st_sf_phone(message: Message, state: FSMContext) -> None:
-    phone = (message.text or "").strip()
+async def st_sf_phone(message: Message, state: FSMContext, bot: Bot) -> None:
     uid = message.from_user.id
     sf_dir = os.path.join(SESSIONS_DIR, "sf_accounts")
     os.makedirs(sf_dir, exist_ok=True)
     sess_base = os.path.join(sf_dir, f"sf_{uid}_{int(time.time())}")
     proxy = await get_proxy_dict()
+
+    old_cli = _PENDING_CLIENTS.pop(f"sf_{uid}", None)
+    if old_cli is not None:
+        try:
+            await old_cli.disconnect()
+        except Exception:
+            pass
+
+    # 1) .zip archive upload (Telethon / Pyrogram / tdata)
+    if message.document and message.document.file_name and message.document.file_name.lower().endswith(".zip"):
+        zip_path = os.path.join(tempfile.gettempdir(), f"sf_zip_{uid}_{int(time.time())}.zip")
+        work_dir = os.path.join(tempfile.gettempdir(), f"sf_ext_{uid}_{int(time.time())}")
+        status_msg = await message.answer("📦 Extracting and verifying session from ZIP archive...")
+        live_clients: List[Tuple[TelegramClient, str, int]] = []
+        try:
+            await bot.download(message.document, destination=zip_path)
+            candidates = await asyncio.to_thread(_extract_all_sessions_from_zip, zip_path, work_dir)
+            if not candidates:
+                await status_msg.edit_text("❌ No valid Telegram sessions (Telethon, Pyrogram, or tdata) found inside the ZIP file.")
+                return
+            live_clients, _dup_cnt = await _deduplicate_live_sessions(candidates, proxy=proxy)
+            if not live_clients:
+                await status_msg.edit_text("❌ None of the sessions inside the ZIP archive are authorized.")
+                return
+            client, _saved_str, _tg_uid = live_clients[0]
+            if len(live_clients) > 1:
+                await _disconnect_clients_list(live_clients[1:])
+            try:
+                await status_msg.delete()
+            except Exception:
+                pass
+            await _finish_sf_inspection(message, state, client, sess_base)
+        except Exception as e:
+            await _disconnect_clients_list(live_clients)
+            await state.clear()
+            await status_msg.edit_text(f"❌ Failed to process ZIP archive:\n<code>{e}</code>")
+        finally:
+            if os.path.exists(zip_path):
+                try:
+                    os.remove(zip_path)
+                except Exception:
+                    pass
+            if os.path.isdir(work_dir):
+                shutil.rmtree(work_dir, ignore_errors=True)
+        return
+
+    # 2) .session file upload (Telethon or Pyrogram)
+    if message.document and message.document.file_name and message.document.file_name.lower().endswith(".session"):
+        saved_sess_path = sess_base + ".session"
+        client = None
+        try:
+            await bot.download(message.document, destination=saved_sess_path)
+            parsed = _extract_session_from_sqlite(saved_sess_path)
+            if parsed:
+                client = make_telethon_client(StringSession(parsed[0]), proxy=proxy)
+            else:
+                client = make_telethon_client(saved_sess_path, proxy=proxy)
+            await asyncio.wait_for(client.connect(), timeout=20)
+            if not await client.is_user_authorized():
+                await client.disconnect()
+                try:
+                    os.remove(saved_sess_path)
+                except Exception:
+                    pass
+                await state.clear()
+                await message.answer("❌ Session file is not authorized.")
+                return
+            await _finish_sf_inspection(message, state, client, sess_base)
+        except Exception as e:
+            if client is not None:
+                try:
+                    await client.disconnect()
+                except Exception:
+                    pass
+            if os.path.exists(saved_sess_path):
+                try:
+                    os.remove(saved_sess_path)
+                except Exception:
+                    pass
+            await state.clear()
+            await message.answer(f"❌ Failed to load session file:\n<code>{e}</code>")
+        return
+
+    text = (message.text or "").strip()
+    if not text:
+        await message.answer("❌ Please send a phone number, string session, or upload a <code>.session</code> / <code>.zip</code> file.")
+        return
+
+    # 3) StringSession flow
+    if len(text) > 60 and " " not in text:
+        client = None
+        try:
+            client = make_telethon_client(StringSession(text), proxy=proxy)
+            await asyncio.wait_for(client.connect(), timeout=20)
+            if not await client.is_user_authorized():
+                await client.disconnect()
+                await state.clear()
+                await message.answer("❌ String session is not authorized.")
+                return
+            await _finish_sf_inspection(message, state, client, sess_base)
+        except Exception as e:
+            if client is not None:
+                try:
+                    await client.disconnect()
+                except Exception:
+                    pass
+            await state.clear()
+            await message.answer(f"❌ Failed to load string session:\n<code>{e}</code>")
+        return
+
+    # 4) Phone number flow
+    phone = text
     client = make_telethon_client(sess_base, proxy=proxy)
     await client.connect()
     try:
@@ -7521,5 +7636,3 @@ async def main() -> None:
 
 if __name__ == "__main__":
     asyncio.run(main())
-
-
