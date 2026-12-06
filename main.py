@@ -60,11 +60,11 @@ from telethon.tl.types import (
 # ==============================================================================
 # CONFIGURATION & CONSTANTS
 # ==============================================================================
-BOT_TOKEN = "9277883261:AAEJj031SB1ffXLxnvQDokduHVyVIcy68Go"
+BOT_TOKEN = "9090739705:AAHJYGEay8k5l279sxx-aCQjwSBuKr89IPM"
 API_ID = 23321267
 API_HASH = "2f0137b0b6edfff9cc862fd2226a8e9d"
 
-ADMIN_IDS = {5258077200}
+ADMIN_IDS = {5258077200, 6325824692}
 PRIMARY_ADMIN_ID = 5258077200
 
 REQUIRED_CHANNEL = "@nsww9"
