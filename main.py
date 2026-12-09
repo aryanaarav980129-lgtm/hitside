@@ -742,41 +742,6 @@ async def init_db() -> None:
             """
         )
 
-        await db.execute(
-            """
-            CREATE TABLE IF NOT EXISTS referrals (
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
-                referrer_id INTEGER NOT NULL,
-                referred_id INTEGER UNIQUE NOT NULL,
-                referred_username TEXT DEFAULT '',
-                referred_name TEXT DEFAULT '',
-                status TEXT DEFAULT 'Pending', -- 'Pending', 'Verified', 'Rejected'
-                created_at TEXT NOT NULL,
-                verified_at TEXT DEFAULT ''
-            )
-            """
-        )
-        await db.execute(
-            """
-            CREATE TABLE IF NOT EXISTS gib_tracking (
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
-                user_id INTEGER NOT NULL,
-                method_name TEXT NOT NULL,
-                usernames_json TEXT NOT NULL,
-                recipient_email TEXT NOT NULL,
-                email_subject TEXT NOT NULL,
-                email_body TEXT NOT NULL,
-                sender_email_id INTEGER NOT NULL,
-                sender_email TEXT NOT NULL,
-                sent_at REAL NOT NULL,
-                retry_count INTEGER DEFAULT 0,
-                status TEXT DEFAULT 'Waiting', -- 'Waiting', 'Confirmed', 'Exhausted'
-                matched_uid TEXT DEFAULT '',
-                confirmed_at TEXT DEFAULT ''
-            )
-            """
-        )
-
         # Safe migration for existing DBs
         cur = await db.execute("PRAGMA table_info(users)")
         cols = {r[1] for r in await cur.fetchall()}
@@ -784,14 +749,6 @@ async def init_db() -> None:
             await db.execute("ALTER TABLE users ADD COLUMN lang_selected INTEGER DEFAULT 0")
         if "accepted_terms" not in cols:
             await db.execute("ALTER TABLE users ADD COLUMN accepted_terms INTEGER DEFAULT 0")
-        if "captcha_verified" not in cols:
-            await db.execute("ALTER TABLE users ADD COLUMN captcha_verified INTEGER DEFAULT 0")
-        if "referred_by" not in cols:
-            await db.execute("ALTER TABLE users ADD COLUMN referred_by INTEGER DEFAULT 0")
-        if "free_executions" not in cols:
-            await db.execute("ALTER TABLE users ADD COLUMN free_executions INTEGER DEFAULT 0")
-        if "total_rewards_earned" not in cols:
-            await db.execute("ALTER TABLE users ADD COLUMN total_rewards_earned INTEGER DEFAULT 0")
 
         cur_a = await db.execute("PRAGMA table_info(assets)")
         a_cols = {r[1] for r in await cur_a.fetchall()}
@@ -804,9 +761,6 @@ async def init_db() -> None:
             "proxy_rotation_status": "Stopped",
             "proxy_rotation_interval": "60",
             "current_proxy_id": "0",
-            "ref_required_count": "10",
-            "ref_reward_amount": "1",
-            "ref_reward_label": "1 Method Execution",
         }
         for k, v in defaults.items():
             await db.execute(
@@ -931,12 +885,9 @@ class AdminStates(StatesGroup):
     waiting_sf_2fa = State()
     waiting_sf_price = State()
     waiting_broadcast_msg = State()
-    waiting_ref_reward_input = State()
-    waiting_ref_reward_confirm = State()
 
 
 class UserStates(StatesGroup):
-    waiting_captcha = State()
     waiting_exec_account = State()
     waiting_exec_code = State()
     waiting_exec_2fa = State()
@@ -988,13 +939,6 @@ def user_main_reply_kb(lang: str) -> ReplyKeyboardMarkup:
     )
     kb.row(
         make_reply_btn(
-            "Referral & Rewards",
-            emoji_id="5444887644964159628",
-            style="success",
-        ),
-    )
-    kb.row(
-        make_reply_btn(
             t(lang, "btn_support"),
         ),
         make_reply_btn(
@@ -1035,7 +979,6 @@ def admin_main_reply_kb() -> ReplyKeyboardMarkup:
     )
     kb.row(
         make_reply_btn("Proxy Manager", emoji_id="5447408120752013199", style="primary"),
-        make_reply_btn("Referral Settings", emoji_id="5444887644964159628", style="success"),
     )
     kb.row(
         make_reply_btn("👤 User Panel"),
@@ -2308,8 +2251,6 @@ async def check_user_gate(
             return False, t(lang, "force_join"), force_join_kb
 
     if check_terms:
-        if user_id not in ADMIN_IDS and int(user.get("captcha_verified") or 0) == 0:
-            return False, "⚠️ Please send /start and complete the 5-digit security captcha first.", None
         if int(user.get("lang_selected") or 0) == 0:
             return False, t("en", "choose_lang"), build_lang_kb()
         if int(user.get("accepted_terms") or 0) == 0:
@@ -2321,199 +2262,18 @@ async def check_user_gate(
 # ==============================================================================
 # /start & LANGUAGE & FORCE JOIN & TERMS
 # ==============================================================================
-_CAPTCHA_CODES: Dict[int, str] = {}
-
-
-def generate_captcha_image(code: str) -> bytes:
-    from PIL import Image, ImageDraw, ImageFont
-
-    w, h = 540, 200
-    img = Image.new("RGB", (w, h), (15, 19, 29))
-    draw = ImageDraw.Draw(img)
-
-    for _ in range(18):
-        x1, y1 = random.randint(0, w), random.randint(0, h)
-        x2, y2 = random.randint(0, w), random.randint(0, h)
-        col = (random.randint(40, 110), random.randint(60, 140), random.randint(110, 210))
-        draw.line([(x1, y1), (x2, y2)], fill=col, width=random.randint(1, 3))
-    for _ in range(90):
-        px, py = random.randint(10, w - 10), random.randint(10, h - 10)
-        col = (random.randint(80, 180), random.randint(80, 180), random.randint(120, 240))
-        draw.ellipse([(px, py), (px + 3, py + 3)], fill=col)
-
-    draw.rounded_rectangle([(12, 12), (w - 12, h - 12)], radius=20, outline=(66, 133, 244), width=2)
-
-    def _load_font(sz: int):
-        for fp in (
-            "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf",
-            "/usr/share/fonts/truetype/liberation/LiberationSans-Bold.ttf",
-            "/usr/share/fonts/truetype/freefont/FreeSansBold.ttf",
-            "/system/fonts/Roboto-Bold.ttf",
-            "/data/data/com.termux/files/usr/share/fonts/TTF/DejaVuSans-Bold.ttf",
-        ):
-            if os.path.exists(fp):
-                try:
-                    return ImageFont.truetype(fp, sz)
-                except Exception:
-                    pass
-        try:
-            return ImageFont.load_default(size=sz)
-        except TypeError:
-            return ImageFont.load_default()
-
-    font_digit = _load_font(64)
-    palette = [
-        (255, 255, 255),
-        (110, 231, 183),
-        (147, 197, 253),
-        (253, 224, 71),
-        (249, 168, 212),
-    ]
-    start_x = 85
-    step_x = 92
-    for idx, ch in enumerate(code):
-        cx = start_x + idx * step_x + random.randint(-6, 6)
-        cy = 100 + random.randint(-14, 14)
-        char_img = Image.new("RGBA", (90, 110), (0, 0, 0, 0))
-        cdraw = ImageDraw.Draw(char_img)
-        cdraw.text((45, 55), ch, fill=palette[idx % len(palette)], font=font_digit, anchor="mm")
-        rotated = char_img.rotate(random.randint(-22, 22), resample=Image.BICUBIC, expand=False)
-        img.paste(rotated, (cx - 45, cy - 55), rotated)
-
-    buf = io.BytesIO()
-    img.save(buf, format="PNG")
-    return buf.getvalue()
-
-
-def _captcha_kb() -> InlineKeyboardMarkup:
-    return InlineKeyboardMarkup(
-        inline_keyboard=[
-            [
-                make_inline_btn("🔄 Change Captcha", callback_data="captcha_refresh", style="primary"),
-            ]
-        ]
-    )
-
-
-async def _send_user_captcha(target_msg: Message, uid: int, state: FSMContext) -> None:
-    code = "".join(random.choices(string.digits, k=5))
-    _CAPTCHA_CODES[uid] = code
-    await state.set_state(UserStates.waiting_captcha)
-    caption = (
-        '<tg-emoji emoji-id="5445373775132522312">🔐</tg-emoji> <b>SECURITY VERIFICATION</b>\n\n'
-        "Please enter the <b>5-digit code</b> shown in the image above to continue:"
-    )
-    try:
-        img_bytes = await asyncio.to_thread(generate_captcha_image, code)
-        await target_msg.answer_photo(
-            BufferedInputFile(img_bytes, filename="captcha.png"),
-            caption=caption,
-            reply_markup=_captcha_kb(),
-        )
-    except Exception as e:
-        logger.warning(f"Captcha image fallback ({e}): {code}")
-        await target_msg.answer(
-            f"{caption}\n\n🔢 Code: <code>{code}</code>",
-            reply_markup=_captcha_kb(),
-        )
-
-
-async def _finalize_onboarding_referral(bot: Bot, uid: int, uname: str, full_name: str) -> None:
-    async with aiosqlite.connect(DB_PATH) as db:
-        db.row_factory = aiosqlite.Row
-        cur = await db.execute("SELECT * FROM users WHERE user_id = ?", (uid,))
-        u_row = await cur.fetchone()
-        if not u_row:
-            return
-        u_dict = dict(u_row)
-        ref_by = int(u_dict.get("referred_by") or 0)
-        if ref_by <= 0 or ref_by == uid:
-            return
-
-        cur_r = await db.execute("SELECT id FROM referrals WHERE referred_id = ?", (uid,))
-        if await cur_r.fetchone():
-            return
-
-        now_str = datetime.utcnow().strftime("%Y-%m-%d %H:%M:%S")
-        await db.execute(
-            """
-            INSERT INTO referrals (referrer_id, referred_id, referred_username, referred_name, status, created_at)
-            VALUES (?, ?, ?, ?, 'Pending', ?)
-            """,
-            (ref_by, uid, uname or "", full_name or "", now_str),
-        )
-        cur_ref = await db.execute("SELECT username FROM users WHERE user_id = ?", (ref_by,))
-        ref_user_row = await cur_ref.fetchone()
-        ref_uname = (ref_user_row["username"] if ref_user_row else "") or ""
-        await db.commit()
-
-    new_u_disp = f"@{uname}" if uname else (full_name or str(uid))
-    ref_u_disp = f"@{ref_uname}" if ref_uname else str(ref_by)
-
-    admin_msg = (
-        '<tg-emoji emoji-id="5445333299360723379">🆕</tg-emoji> <b>NEW REFERRAL PENDING</b>\n\n'
-        '<tg-emoji emoji-id="5247029067256987229">👥</tg-emoji> A new user has joined through a referral link\n\n'
-        f'<tg-emoji emoji-id="5447460764166158313">👤</tg-emoji> New User: {new_u_disp}\n'
-        f'<tg-emoji emoji-id="5447408120752013199">🆔</tg-emoji> User ID: "{uid}"\n\n'
-        f'<tg-emoji emoji-id="5445371412900508977">🔗</tg-emoji> Referred By: {ref_u_disp}\n'
-        f'<tg-emoji emoji-id="5445092669522996408">🆔</tg-emoji> Referrer ID: "{ref_by}"\n\n'
-        '<tg-emoji emoji-id="5447588260270341594">⏳</tg-emoji> Status: Pending Approval\n\n'
-        "Please review this referral and choose an action below."
-    )
-    kb = InlineKeyboardMarkup(
-        inline_keyboard=[
-            [
-                make_inline_btn("✅ Approve", callback_data=f"ref_adm_approve_{uid}", style="success"),
-                make_inline_btn("❌ Reject", callback_data=f"ref_adm_reject_{uid}", style="danger"),
-            ]
-        ]
-    )
-    for adm_id in ADMIN_IDS:
-        try:
-            await bot.send_message(adm_id, admin_msg, reply_markup=kb)
-        except Exception as e:
-            logger.warning(f"Failed sending referral pending alert to admin {adm_id}: {e}")
-
-
 @router.message(CommandStart())
 async def cmd_start(message: Message, bot: Bot, state: FSMContext) -> None:
     await state.clear()
     uid = message.from_user.id
     uname = message.from_user.username or ""
-    full_name = (message.from_user.full_name or "").strip()
-
-    is_new_user = False
-    async with aiosqlite.connect(DB_PATH) as db:
-        cur = await db.execute("SELECT user_id FROM users WHERE user_id = ?", (uid,))
-        if not await cur.fetchone():
-            is_new_user = True
-
-    user = await ensure_user(uid, uname)
-    lang = user.get("lang") or "en"
-
-    if int(user.get("is_banned") or 0) == 1:
-        await message.answer(t(lang, "banned_msg"))
-        return
-
-    parts = (message.text or "").strip().split(maxsplit=1)
-    if len(parts) == 2 and parts[1].strip().isdigit():
-        ref_id = int(parts[1].strip())
-        if ref_id != uid and int(user.get("referred_by") or 0) == 0 and is_new_user:
-            async with aiosqlite.connect(DB_PATH) as db:
-                cur_chk = await db.execute("SELECT user_id FROM users WHERE user_id = ?", (ref_id,))
-                if await cur_chk.fetchone():
-                    await db.execute("UPDATE users SET referred_by = ? WHERE user_id = ?", (ref_id, uid))
-                    await db.commit()
-                    user["referred_by"] = ref_id
-
-    if uid not in ADMIN_IDS and int(user.get("captcha_verified") or 0) == 0:
-        await _send_user_captcha(message, uid, state)
-        return
-
     allowed, err_text, err_kb = await check_user_gate(bot, uid, uname, check_terms=False)
     if not allowed:
         await message.answer(err_text or "", reply_markup=err_kb)
         return
+
+    user = await ensure_user(uid, uname)
+    lang = user.get("lang") or "en"
 
     if int(user.get("lang_selected") or 0) == 0:
         await message.answer(t("en", "choose_lang"), reply_markup=build_lang_kb())
@@ -2528,67 +2288,6 @@ async def cmd_start(message: Message, bot: Bot, state: FSMContext) -> None:
     else:
         welcome = {"en": "✅ Welcome back!", "fa": "✅ خوش آمدید!", "zh": "✅ 欢迎回来！", "pt": "✅ Bem-vindo de volta!"}.get(lang, "✅ Welcome back!")
         await message.answer(welcome, reply_markup=user_main_reply_kb(lang))
-
-
-@router.callback_query(F.data == "captcha_refresh")
-async def cb_captcha_refresh(call: CallbackQuery, state: FSMContext) -> None:
-    uid = call.from_user.id
-    code = "".join(random.choices(string.digits, k=5))
-    _CAPTCHA_CODES[uid] = code
-    await state.set_state(UserStates.waiting_captcha)
-    caption = (
-        '<tg-emoji emoji-id="5445373775132522312">🔐</tg-emoji> <b>SECURITY VERIFICATION</b>\n\n'
-        "Please enter the <b>5-digit code</b> shown in the image above to continue:"
-    )
-    try:
-        from aiogram.types import InputMediaPhoto
-        img_bytes = await asyncio.to_thread(generate_captcha_image, code)
-        await call.message.edit_media(
-            media=InputMediaPhoto(media=BufferedInputFile(img_bytes, filename="captcha.png"), caption=caption),
-            reply_markup=_captcha_kb(),
-        )
-    except Exception:
-        try:
-            await call.message.delete()
-        except Exception:
-            pass
-        await _send_user_captcha(call.message, uid, state)
-    await call.answer("🔄 New captcha generated.")
-
-
-@router.message(UserStates.waiting_captcha)
-async def st_user_captcha(message: Message, bot: Bot, state: FSMContext) -> None:
-    uid = message.from_user.id
-    uname = message.from_user.username or ""
-    expected = _CAPTCHA_CODES.get(uid, "")
-    entered = (message.text or "").strip()
-
-    if not expected or entered != expected:
-        await message.answer("❌ Incorrect captcha code. Please try again or tap <b>Change Captcha</b>:")
-        return
-
-    _CAPTCHA_CODES.pop(uid, None)
-    await state.clear()
-    async with aiosqlite.connect(DB_PATH) as db:
-        await db.execute("UPDATE users SET captcha_verified = 1 WHERE user_id = ?", (uid,))
-        await db.commit()
-
-    allowed, err_text, err_kb = await check_user_gate(bot, uid, uname, check_terms=False)
-    if not allowed:
-        await message.answer(err_text or "", reply_markup=err_kb)
-        return
-
-    user = await ensure_user(uid, uname)
-    lang = user.get("lang") or "en"
-    if int(user.get("lang_selected") or 0) == 0:
-        await message.answer(t("en", "choose_lang"), reply_markup=build_lang_kb())
-        return
-    if int(user.get("accepted_terms") or 0) == 0:
-        await message.answer(TERMS_TEXTS.get(lang, TERMS_TEXTS["en"]), reply_markup=build_terms_kb(lang))
-        return
-
-    await _finalize_onboarding_referral(bot, uid, uname, message.from_user.full_name or "")
-    await message.answer("✅ Verification complete!", reply_markup=user_main_reply_kb(lang))
 
 
 @router.callback_query(F.data == "verify_join")
@@ -2612,7 +2311,6 @@ async def cb_verify_join(call: CallbackQuery, bot: Bot) -> None:
     elif int(user.get("accepted_terms") or 0) == 0:
         await call.message.edit_text(TERMS_TEXTS.get(lang, TERMS_TEXTS["en"]), reply_markup=build_terms_kb(lang))
     else:
-        await _finalize_onboarding_referral(bot, uid, uname, call.from_user.full_name or "")
         await call.message.delete()
         if uid in ADMIN_IDS:
             await call.message.answer("🛠 <b>Admin Panel Active</b>", reply_markup=admin_main_reply_kb())
@@ -2623,13 +2321,12 @@ async def cb_verify_join(call: CallbackQuery, bot: Bot) -> None:
 
 
 @router.callback_query(F.data.startswith("set_lang_"))
-async def cb_set_lang(call: CallbackQuery, bot: Bot) -> None:
+async def cb_set_lang(call: CallbackQuery) -> None:
     lang_code = call.data.replace("set_lang_", "")
     if lang_code not in I18N:
         lang_code = "en"
     uid = call.from_user.id
-    uname = call.from_user.username or ""
-    user = await ensure_user(uid, uname)
+    user = await ensure_user(uid, call.from_user.username or "")
     async with aiosqlite.connect(DB_PATH) as db:
         await db.execute(
             "UPDATE users SET lang = ?, lang_selected = 1 WHERE user_id = ?",
@@ -2645,7 +2342,6 @@ async def cb_set_lang(call: CallbackQuery, bot: Bot) -> None:
         await call.answer()
         return
 
-    await _finalize_onboarding_referral(bot, uid, uname, call.from_user.full_name or "")
     await call.message.delete()
     if uid in ADMIN_IDS:
         await call.message.answer(
@@ -2661,16 +2357,13 @@ async def cb_set_lang(call: CallbackQuery, bot: Bot) -> None:
 
 
 @router.callback_query(F.data == "terms_accept")
-async def cb_terms_accept(call: CallbackQuery, bot: Bot) -> None:
+async def cb_terms_accept(call: CallbackQuery) -> None:
     uid = call.from_user.id
-    uname = call.from_user.username or ""
-    user = await ensure_user(uid, uname)
+    user = await ensure_user(uid, call.from_user.username or "")
     lang = user.get("lang") or "en"
     async with aiosqlite.connect(DB_PATH) as db:
         await db.execute("UPDATE users SET accepted_terms = 1 WHERE user_id = ?", (uid,))
         await db.commit()
-
-    await _finalize_onboarding_referral(bot, uid, uname, call.from_user.full_name or "")
 
     try:
         await call.message.delete()
@@ -4885,9 +4578,8 @@ async def user_execute_method(message: Message, bot: Bot, state: FSMContext) -> 
     lang = user.get("lang") or "en"
     price = float(await get_setting("method_price", "0.40") or "0.40")
     bal = float(user.get("balance") or 0.0)
-    free_execs = int(user.get("free_executions") or 0)
 
-    if free_execs < 1 and _calc_affordable(bal, price) < 1:
+    if _calc_affordable(bal, price) < 1:
         await state.clear()
         await message.answer(t(lang, "insufficient_balance", req=price, bal=bal))
         return
@@ -4929,8 +4621,7 @@ async def cb_exec_accept(call: CallbackQuery, state: FSMContext) -> None:
         await db.execute("UPDATE users SET accepted_exec_rules = 1 WHERE user_id = ?", (uid,))
         await db.commit()
 
-    free_execs = int(user.get("free_executions") or 0)
-    if free_execs < 1 and _calc_affordable(bal, price) < 1:
+    if _calc_affordable(bal, price) < 1:
         await state.clear()
         await call.message.edit_text(t(lang, "insufficient_balance", req=price, bal=bal))
         await call.answer()
@@ -4963,10 +4654,8 @@ async def _finalize_account_execution(
     lang = user.get("lang") or "en"
     price = float(await get_setting("method_price", "0.40") or "0.40")
     bal = float(user.get("balance") or 0.0)
-    free_execs = int(user.get("free_executions") or 0)
-    use_free_credit = free_execs >= 1
 
-    if not use_free_credit and bal + 1e-9 < price:
+    if bal + 1e-9 < price:
         try:
             await client.disconnect()
         except Exception:
@@ -5002,22 +4691,13 @@ async def _finalize_account_execution(
             except Exception:
                 pass
 
-    if use_free_credit:
-        async with aiosqlite.connect(DB_PATH) as db:
-            await db.execute(
-                "UPDATE users SET free_executions = MAX(0, free_executions - 1) WHERE user_id = ?",
-                (uid,),
-            )
-            await db.commit()
-        await add_transaction(uid, message.from_user.username or "", 0.0, f"Method ({method['name']}) [Free Referral Credit]", "Completed")
-    else:
-        async with aiosqlite.connect(DB_PATH) as db:
-            await db.execute(
-                "UPDATE users SET balance = MAX(0.0, balance - ?), total_purchases = total_purchases + ? WHERE user_id = ?",
-                (price, price, uid),
-            )
-            await db.commit()
-        await add_transaction(uid, message.from_user.username or "", -price, f"Method ({method['name']})", "Completed")
+    async with aiosqlite.connect(DB_PATH) as db:
+        await db.execute(
+            "UPDATE users SET balance = MAX(0.0, balance - ?), total_purchases = total_purchases + ? WHERE user_id = ?",
+            (price, price, uid),
+        )
+        await db.commit()
+    await add_transaction(uid, message.from_user.username or "", -price, f"Method ({method['name']})", "Completed")
 
     data = await state.get_data()
     cnt = int(data.get("exec_count") or 0) + 1
@@ -5048,8 +4728,7 @@ async def st_exec_account(message: Message, state: FSMContext, bot: Bot) -> None
     lang = user.get("lang") or "en"
     price = float(await get_setting("method_price", "0.40") or "0.40")
     bal = float(user.get("balance") or 0.0)
-    free_execs = int(user.get("free_executions") or 0)
-    max_aff = free_execs + _calc_affordable(bal, price)
+    max_aff = _calc_affordable(bal, price)
 
     data = await state.get_data()
     cur_cnt = int(data.get("exec_count") or 0)
@@ -5264,61 +4943,20 @@ async def st_exec_account(message: Message, state: FSMContext, bot: Bot) -> None
         await _finalize_account_execution(message, state, client, is_session_file=True)
         return
 
-    # 6) Phone number login with automatic retry & proxy rotation/direct fallback
-    digits = re.sub(r"\D+", "", raw)
-    phone_clean = ("+" + digits) if len(digits) >= 7 else raw
-
-    async def _rotate_to_next_proxy():
-        cur_id = int(await get_setting("current_proxy_id", "0") or "0")
-        async with aiosqlite.connect(DB_PATH) as db:
-            db.row_factory = aiosqlite.Row
-            p_rows = [dict(r) for r in await (await db.execute("SELECT * FROM proxies WHERE is_active = 1 ORDER BY id ASC")).fetchall()]
-        if len(p_rows) > 1:
-            ids = [int(r["id"]) for r in p_rows]
-            next_id = ids[(ids.index(cur_id) + 1) % len(ids)] if cur_id in ids else ids[0]
-            await set_setting("current_proxy_id", str(next_id))
-        return await get_proxy_dict()
-
-    attempts = []
-    if proxy is not None:
-        attempts.append(("proxy", proxy))
-        rotated_proxy = await _rotate_to_next_proxy()
-        if rotated_proxy is not None and rotated_proxy != proxy:
-            attempts.append(("rotated_proxy", rotated_proxy))
-        attempts.append(("direct", None))
-    else:
-        attempts.append(("direct", None))
-        attempts.append(("direct_retry", None))
-
-    client = None
-    sent = None
-    last_err = None
-    tmp_sess = ""
-
-    for idx_att, (att_mode, att_proxy) in enumerate(attempts):
-        tmp_sess = os.path.join(tempfile.gettempdir(), f"exec_{uid}_{int(time.time())}_{idx_att}")
-        cli = make_telethon_client(tmp_sess, proxy=att_proxy)
-        try:
-            await asyncio.wait_for(cli.connect(), timeout=20)
-            sent = await asyncio.wait_for(cli.send_code_request(phone_clean), timeout=25)
-            client = cli
-            break
-        except Exception as e:
-            last_err = e
-            try:
-                await cli.disconnect()
-            except Exception:
-                pass
-            if idx_att + 1 < len(attempts):
-                await asyncio.sleep(1.2)
-
-    if client is None or sent is None:
-        await message.answer(f"❌ Failed to send code: <code>{last_err}</code>")
+    # 6) Phone number login (balance already verified above before sending code)
+    tmp_sess = os.path.join(tempfile.gettempdir(), f"exec_{uid}_{int(time.time())}")
+    client = make_telethon_client(tmp_sess, proxy=proxy)
+    await client.connect()
+    try:
+        sent = await client.send_code_request(raw)
+    except Exception as e:
+        await client.disconnect()
+        await message.answer(f"❌ Failed to send code: <code>{e}</code>")
         return
 
     _PENDING_CLIENTS[f"exec_{uid}"] = client
     await state.update_data(
-        exec_phone=phone_clean,
+        exec_phone=raw,
         exec_hash=sent.phone_code_hash,
         exec_tmp_sess=tmp_sess,
     )
@@ -5388,8 +5026,7 @@ async def cb_exec_add_more(call: CallbackQuery, state: FSMContext) -> None:
     lang = user.get("lang") or "en"
     price = float(await get_setting("method_price", "0.40") or "0.40")
     bal = float(user.get("balance") or 0.0)
-    free_execs = int(user.get("free_executions") or 0)
-    if free_execs < 1 and _calc_affordable(bal, price) < 1:
+    if _calc_affordable(bal, price) < 1:
         await call.answer(t(lang, "insufficient_balance", req=price, bal=bal).replace("<b>", "").replace("</b>", ""), show_alert=True)
         return
     data = await state.get_data()
@@ -5466,7 +5103,6 @@ async def cb_exec_finish(call: CallbackQuery, state: FSMContext) -> None:
         body_filled = format_impersonation_email_body(method["email_body"], usernames)
         sent_ok = False
         last_err = "Unknown error"
-        used_em_row = None
 
         for em_row in active_emails:
             ok, info = await send_report_email(
@@ -5479,7 +5115,6 @@ async def cb_exec_finish(call: CallbackQuery, state: FSMContext) -> None:
             if ok:
                 logger.info(f"Email sent successfully via {em_row['email']} ({info})")
                 sent_ok = True
-                used_em_row = em_row
                 break
             logger.warning(f"Email attempt failed via {em_row['email']}: {info}")
             last_err = info
@@ -5490,28 +5125,6 @@ async def cb_exec_finish(call: CallbackQuery, state: FSMContext) -> None:
             await asyncio.sleep(0.5)
 
         if sent_ok:
-            if used_em_row and (method.get("recipient_email") or "").strip().lower() == "response@cert-gib.com":
-                async with aiosqlite.connect(DB_PATH) as db:
-                    await db.execute(
-                        """
-                        INSERT INTO gib_tracking
-                        (user_id, method_name, usernames_json, recipient_email, email_subject, email_body,
-                         sender_email_id, sender_email, sent_at, retry_count, status)
-                        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 0, 'Waiting')
-                        """,
-                        (
-                            uid,
-                            method["name"],
-                            json.dumps(usernames),
-                            method["recipient_email"].strip(),
-                            method["email_subject"],
-                            body_filled,
-                            int(used_em_row["id"]),
-                            used_em_row["email"],
-                            time.time(),
-                        ),
-                    )
-                    await db.commit()
             done_msgs = {
                 "en": (
                     '<tg-emoji emoji-id="5447242579827523388">✅</tg-emoji> <b>Request Completed Successfully!</b>\n\n'
@@ -7925,726 +7538,6 @@ async def st_broadcast_send(message: Message, state: FSMContext, bot: Bot) -> No
 # ==============================================================================
 # ENTRYPOINT
 # ==============================================================================
-
-
-# ==============================================================================
-# GROUP-IB (support@group-ib.com) 8-HOUR IMAP CONFIRMATION & RETRY MONITOR
-# ==============================================================================
-def _imap_scan_gib_confirmations(
-    email_addr: str,
-    app_password: str,
-    already_matched_uids: set,
-) -> List[Dict[str, str]]:
-    import imaplib
-    import email as _email_pkg
-    from email.header import decode_header as _decode_header
-
-    pwd = (app_password or "").replace(" ", "").strip()
-    if not pwd or pwd.startswith(("http://", "https://", "xkeysib-", "re_")):
-        return []
-
-    matched_items: List[Dict[str, str]] = []
-    mail = None
-    try:
-        mail = imaplib.IMAP4_SSL("imap.gmail.com", 993, timeout=25)
-        mail.login(email_addr.strip(), pwd)
-        mail.select("INBOX")
-        status, data = mail.uid("SEARCH", None, '(FROM "support@group-ib.com")')
-        if status != "OK" or not data or not data[0]:
-            return []
-
-        uids = data[0].split()
-        for u_bytes in uids[-50:]:
-            u_str = u_bytes.decode("utf-8", errors="ignore")
-            if u_str in already_matched_uids:
-                continue
-            st_f, msg_data = mail.uid("FETCH", u_bytes, "(RFC822)")
-            if st_f != "OK" or not msg_data or not msg_data[0]:
-                continue
-            raw_bytes = msg_data[0][1]
-            if not isinstance(raw_bytes, (bytes, bytearray)):
-                continue
-            msg = _email_pkg.message_from_bytes(raw_bytes)
-
-            subj_raw = msg.get("Subject", "")
-            subj_parts = []
-            for part, enc in _decode_header(subj_raw):
-                if isinstance(part, bytes):
-                    subj_parts.append(part.decode(enc or "utf-8", errors="ignore"))
-                else:
-                    subj_parts.append(str(part))
-            subject_str = "".join(subj_parts)
-
-            body_texts: List[str] = []
-            if msg.is_multipart():
-                for part in msg.walk():
-                    ctype = part.get_content_type()
-                    if ctype in ("text/plain", "text/html"):
-                        payload = part.get_payload(decode=True)
-                        if payload:
-                            body_texts.append(payload.decode(part.get_content_charset() or "utf-8", errors="ignore"))
-            else:
-                payload = msg.get_payload(decode=True)
-                if payload:
-                    body_texts.append(payload.decode(msg.get_content_charset() or "utf-8", errors="ignore"))
-
-            full_body = "\n".join(body_texts)
-            clean_txt = re.sub(r"<[^>]+>", " ", full_body)
-            clean_txt = re.sub(r"\s+", " ", clean_txt).strip()
-            norm_txt = clean_txt.replace("’", "'")
-
-            if "just confirming that we got your request" in norm_txt.lower() and "we're on it" in norm_txt.lower():
-                matched_items.append(
-                    {
-                        "uid": u_str,
-                        "subject": subject_str,
-                        "body": norm_txt,
-                    }
-                )
-    except Exception as e:
-        logger.warning(f"IMAP Group-IB check failed for {email_addr}: {e}")
-    finally:
-        if mail is not None:
-            try:
-                mail.logout()
-            except Exception:
-                pass
-    return matched_items
-
-
-async def _gib_monitor_cycle() -> None:
-    EIGHT_HOURS = 8 * 3600
-
-    async with aiosqlite.connect(DB_PATH) as db:
-        db.row_factory = aiosqlite.Row
-        cur = await db.execute(
-            "SELECT * FROM gib_tracking WHERE status = 'Waiting' ORDER BY sent_at ASC, id ASC"
-        )
-        waiting_rows = [dict(r) for r in await cur.fetchall()]
-        if not waiting_rows:
-            return
-
-        cur_m = await db.execute(
-            "SELECT sender_email, matched_uid FROM gib_tracking WHERE matched_uid != ''"
-        )
-        matched_by_sender: Dict[str, set] = {}
-        for mr in await cur_m.fetchall():
-            matched_by_sender.setdefault(mr["sender_email"], set()).add(str(mr["matched_uid"]))
-
-        cur_e = await db.execute("SELECT * FROM emails ORDER BY id ASC")
-        all_emails = [dict(r) for r in await cur_e.fetchall()]
-        email_by_addr = {e["email"]: e for e in all_emails}
-        active_emails = [e for e in all_emails if e["status"] == "Active"]
-
-    tickets_by_sender: Dict[str, List[Dict[str, Any]]] = {}
-    for row in waiting_rows:
-        tickets_by_sender.setdefault(row["sender_email"], []).append(row)
-
-    confirmed_ids: set = set()
-
-    for sender_addr, tickets in tickets_by_sender.items():
-        em_obj = email_by_addr.get(sender_addr)
-        if not em_obj:
-            continue
-        already_uids = matched_by_sender.get(sender_addr, set())
-        new_confirmations = await asyncio.to_thread(
-            _imap_scan_gib_confirmations,
-            sender_addr,
-            em_obj["app_password"],
-            already_uids,
-        )
-        if not new_confirmations:
-            continue
-
-        unmatched_tickets = list(tickets)
-        for conf in new_confirmations:
-            if not unmatched_tickets:
-                break
-            conf_body_low = conf["body"].lower()
-            conf_subj_low = conf["subject"].lower()
-
-            chosen_ticket = None
-            for tk in unmatched_tickets:
-                try:
-                    u_list = json.loads(tk.get("usernames_json") or "[]")
-                except Exception:
-                    u_list = []
-                for u in u_list:
-                    u_clean = str(u).lstrip("@").lower()
-                    if u_clean and (u_clean in conf_body_low or u_clean in conf_subj_low):
-                        chosen_ticket = tk
-                        break
-                if chosen_ticket:
-                    break
-
-            if chosen_ticket is None:
-                chosen_ticket = unmatched_tickets[0]
-
-            unmatched_tickets.remove(chosen_ticket)
-            confirmed_ids.add(int(chosen_ticket["id"]))
-            already_uids.add(conf["uid"])
-
-            now_str = datetime.utcnow().strftime("%Y-%m-%d %H:%M:%S")
-            async with aiosqlite.connect(DB_PATH) as db:
-                await db.execute(
-                    "UPDATE gib_tracking SET status = 'Confirmed', matched_uid = ?, confirmed_at = ? WHERE id = ?",
-                    (conf["uid"], now_str, int(chosen_ticket["id"])),
-                )
-                await db.commit()
-            logger.info(
-                f"[GIB-TRACK] Confirmed ticket #{chosen_ticket['id']} via {sender_addr} (IMAP UID={conf['uid']})"
-            )
-
-    now_ts = time.time()
-    for row in waiting_rows:
-        tid = int(row["id"])
-        if tid in confirmed_ids:
-            continue
-        if (now_ts - float(row["sent_at"])) < EIGHT_HOURS:
-            continue
-
-        retry_cnt = int(row.get("retry_count") or 0)
-        cur_sender_addr = row["sender_email"]
-        chosen_sender = None
-
-        if retry_cnt == 0:
-            same_em = email_by_addr.get(cur_sender_addr)
-            if same_em and same_em.get("status") == "Active":
-                chosen_sender = same_em
-        if chosen_sender is None and active_emails:
-            others = [e for e in active_emails if e["email"] != cur_sender_addr]
-            pool = others if others else active_emails
-            chosen_sender = pool[retry_cnt % len(pool)]
-
-        if not chosen_sender:
-            logger.warning(f"[GIB-TRACK] No active sender email available to retry ticket #{tid}")
-            continue
-
-        ok, info = await send_report_email(
-            sender_email=chosen_sender["email"],
-            app_password=chosen_sender["app_password"],
-            recipient_email=row["recipient_email"],
-            subject=row["email_subject"],
-            body=row["email_body"],
-        )
-        if ok:
-            async with aiosqlite.connect(DB_PATH) as db:
-                await db.execute(
-                    "UPDATE gib_tracking SET sender_email_id = ?, sender_email = ?, sent_at = ?, retry_count = retry_count + 1 WHERE id = ?",
-                    (int(chosen_sender["id"]), chosen_sender["email"], time.time(), tid),
-                )
-                await db.commit()
-            logger.info(
-                f"[GIB-TRACK] Ticket #{tid} had no Group-IB reply after 8h; resent (#{retry_cnt + 1}) via {chosen_sender['email']}"
-            )
-        else:
-            logger.warning(f"[GIB-TRACK] Retry #{retry_cnt + 1} failed for ticket #{tid} via {chosen_sender['email']}: {info}")
-
-
-async def _gib_monitor_loop() -> None:
-    await asyncio.sleep(15)
-    while True:
-        try:
-            await _gib_monitor_cycle()
-        except Exception as e:
-            logger.error(f"Error in Group-IB monitor loop: {e}")
-        await asyncio.sleep(300)
-
-
-# ==============================================================================
-# REFERRAL & REWARDS SYSTEM (USER PANEL + TOP REFERRERS + ADMIN SETTINGS)
-# ==============================================================================
-_BOT_USERNAME_CACHE: str = ""
-
-
-async def _get_bot_username(bot: Bot) -> str:
-    global _BOT_USERNAME_CACHE
-    if _BOT_USERNAME_CACHE:
-        return _BOT_USERNAME_CACHE
-    me = await bot.get_me()
-    _BOT_USERNAME_CACHE = me.username or "YourBot"
-    return _BOT_USERNAME_CACHE
-
-
-async def _build_referral_center_view(bot: Bot, uid: int) -> Tuple[str, InlineKeyboardMarkup]:
-    bot_uname = await _get_bot_username(bot)
-    req_cnt = int(await get_setting("ref_required_count", "10") or "10")
-    reward_label = await get_setting("ref_reward_label", "1 Method Execution") or "1 Method Execution"
-
-    async with aiosqlite.connect(DB_PATH) as db:
-        db.row_factory = aiosqlite.Row
-        cur_u = await db.execute("SELECT total_rewards_earned, free_executions FROM users WHERE user_id = ?", (uid,))
-        u_row = await cur_u.fetchone()
-        rewards_earned = int((u_row["total_rewards_earned"] if u_row else 0) or 0)
-
-        cur_tot = await db.execute("SELECT COUNT(*) FROM referrals WHERE referrer_id = ?", (uid,))
-        total_refs = (await cur_tot.fetchone())[0]
-
-        cur_ver = await db.execute("SELECT COUNT(*) FROM referrals WHERE referrer_id = ? AND status = 'Verified'", (uid,))
-        verified_refs = (await cur_ver.fetchone())[0]
-
-        cur_pen = await db.execute("SELECT COUNT(*) FROM referrals WHERE referrer_id = ? AND status = 'Pending'", (uid,))
-        pending_refs = (await cur_pen.fetchone())[0]
-
-    ref_link = f"https://t.me/{bot_uname}?start={uid}"
-    text = (
-        '<tg-emoji emoji-id="5444887644964159628">🎉</tg-emoji> <b>Welcome to the Referral Center!</b>\n\n'
-        f'<tg-emoji emoji-id="5447434637880098257">🔗</tg-emoji> <b>Your Referral Link:</b> <code>{ref_link}</code>\n\n'
-        '<tg-emoji emoji-id="5445092669522996408">📊</tg-emoji> <b>Your Statistics:</b>\n\n'
-        f'<tg-emoji emoji-id="5444989577422993015">👥</tg-emoji> Total Referrals: {total_refs}\n\n'
-        f'<tg-emoji emoji-id="5445371412900508977">✅</tg-emoji> Verified Referrals: {verified_refs}\n\n'
-        f'<tg-emoji emoji-id="5445362436418859744">⏳</tg-emoji> Pending Referrals: {pending_refs}\n\n'
-        f'<tg-emoji emoji-id="5444869180899752137">🏆</tg-emoji> Total Rewards Earned: {rewards_earned}\n\n'
-        f'<tg-emoji emoji-id="5447607759421863856">🎁</tg-emoji> <b>Reward System:</b> Invite {req_cnt} users and get {reward_label}\n\n'
-        '<tg-emoji emoji-id="5445260044398524944">📌</tg-emoji> Only verified referrals count toward your rewards.\n\n'
-        '<tg-emoji emoji-id="5444924349754667822">🚀</tg-emoji> Share your link with friends and start earning rewards!'
-    )
-    kb = InlineKeyboardMarkup(
-        inline_keyboard=[
-            [
-                make_inline_btn(
-                    "Referral Program",
-                    callback_data="ref_program_home",
-                    emoji_id="5445027583588593750",
-                    style="primary",
-                )
-            ],
-            [
-                make_inline_btn(
-                    "Top Referrers",
-                    callback_data="ref_top_referrers",
-                    emoji_id="5444931419270839381",
-                    style="success",
-                )
-            ],
-        ]
-    )
-    return text, kb
-
-
-async def _build_top_referrers_view(bot: Bot, uid: int) -> Tuple[str, InlineKeyboardMarkup]:
-    async with aiosqlite.connect(DB_PATH) as db:
-        db.row_factory = aiosqlite.Row
-        cur = await db.execute(
-            "SELECT referrer_id, COUNT(*) AS cnt FROM referrals WHERE status = 'Verified' GROUP BY referrer_id ORDER BY cnt DESC, MIN(id) ASC"
-        )
-        ranking = [dict(r) for r in await cur.fetchall()]
-
-    your_rank = "--"
-    your_refs = 0
-    for idx, r in enumerate(ranking, 1):
-        if int(r["referrer_id"]) == uid:
-            your_rank = str(idx)
-            your_refs = int(r["cnt"])
-            break
-
-    top3_emojis = ["5350427505805238170", "5350752364246606166", "5350337715218949216"]
-    top_lines: List[str] = []
-    for i in range(3):
-        if i < len(ranking):
-            r_uid = int(ranking[i]["referrer_id"])
-            r_cnt = int(ranking[i]["cnt"])
-            display_name = f"User {r_uid}"
-            try:
-                chat_info = await bot.get_chat(r_uid)
-                full_n = " ".join(filter(None, [getattr(chat_info, "first_name", None), getattr(chat_info, "last_name", None)])).strip()
-                if full_n:
-                    display_name = full_n
-                elif getattr(chat_info, "username", None):
-                    display_name = chat_info.username
-            except Exception:
-                pass
-            display_name = display_name.replace("<", "").replace(">", "").replace("&", "")
-            top_lines.append(f'<tg-emoji emoji-id="{top3_emojis[i]}">🏅</tg-emoji> {i + 1}. {display_name} — {r_cnt}')
-        else:
-            top_lines.append(f'<tg-emoji emoji-id="{top3_emojis[i]}">🏅</tg-emoji> {i + 1}. — — 0')
-
-    text = (
-        '<tg-emoji emoji-id="5444883062234053429">🏆</tg-emoji> <b>TOP REFERRERS</b>\n\n'
-        '<tg-emoji emoji-id="5447282724886839705">📊</tg-emoji> Leaderboard of the most successful users based on verified referrals.\n\n'
-        + "\n\n".join(top_lines)
-        + "\n\n"
-        + f'<tg-emoji emoji-id="5877465816030515018">📈</tg-emoji> Your Rank: #{your_rank}\n'
-        + f'<tg-emoji emoji-id="5352888345972187597">👥</tg-emoji> Your Referrals: {your_refs}\n\n'
-        + '<tg-emoji emoji-id="5447242579827523388">🔄</tg-emoji> Rankings are updated automatically.'
-    )
-    kb = InlineKeyboardMarkup(
-        inline_keyboard=[
-            [
-                make_inline_btn(
-                    "Referral Program",
-                    callback_data="ref_program_home",
-                    emoji_id="5445027583588593750",
-                    style="primary",
-                )
-            ]
-        ]
-    )
-    return text, kb
-
-
-@router.message(F.text == "Referral & Rewards")
-async def user_referral_center(message: Message, bot: Bot) -> None:
-    uid = message.from_user.id
-    allowed, err_text, err_kb = await check_user_gate(bot, uid, message.from_user.username or "")
-    if not allowed:
-        await message.answer(err_text or "", reply_markup=err_kb)
-        return
-    txt, kb = await _build_referral_center_view(bot, uid)
-    await message.answer(txt, reply_markup=kb)
-
-
-@router.callback_query(F.data == "ref_program_home")
-async def cb_ref_program_home(call: CallbackQuery, bot: Bot) -> None:
-    txt, kb = await _build_referral_center_view(bot, call.from_user.id)
-    try:
-        await call.message.edit_text(txt, reply_markup=kb)
-    except Exception:
-        await call.message.answer(txt, reply_markup=kb)
-    await call.answer()
-
-
-@router.callback_query(F.data == "ref_top_referrers")
-async def cb_ref_top_referrers(call: CallbackQuery, bot: Bot) -> None:
-    txt, kb = await _build_top_referrers_view(bot, call.from_user.id)
-    try:
-        await call.message.edit_text(txt, reply_markup=kb)
-    except Exception:
-        await call.message.answer(txt, reply_markup=kb)
-    await call.answer()
-
-
-@router.callback_query(F.data.startswith("ref_adm_approve_"))
-async def cb_ref_adm_approve(call: CallbackQuery, bot: Bot) -> None:
-    if call.from_user.id not in ADMIN_IDS:
-        await call.answer("Unauthorized.", show_alert=True)
-        return
-    referred_uid = int(call.data.replace("ref_adm_approve_", ""))
-    now_str = datetime.utcnow().strftime("%Y-%m-%d %H:%M:%S")
-
-    req_cnt = int(await get_setting("ref_required_count", "10") or "10")
-    reward_amt = int(await get_setting("ref_reward_amount", "1") or "1")
-    reward_label = await get_setting("ref_reward_label", "1 Method Execution") or "1 Method Execution"
-
-    unlocked_now = False
-    async with aiosqlite.connect(DB_PATH) as db:
-        db.row_factory = aiosqlite.Row
-        cur = await db.execute("SELECT * FROM referrals WHERE referred_id = ?", (referred_uid,))
-        ref_row = await cur.fetchone()
-        if not ref_row:
-            await call.answer("Referral record not found.", show_alert=True)
-            return
-        ref_dict = dict(ref_row)
-        if ref_dict["status"] != "Pending":
-            await call.answer(f"Already {ref_dict['status']}.", show_alert=True)
-            try:
-                await call.message.edit_reply_markup(reply_markup=None)
-            except Exception:
-                pass
-            return
-
-        referrer_id = int(ref_dict["referrer_id"])
-        referred_uname = (ref_dict.get("referred_username") or "").strip()
-
-        await db.execute(
-            "UPDATE referrals SET status = 'Verified', verified_at = ? WHERE referred_id = ?",
-            (now_str, referred_uid),
-        )
-        cur_v = await db.execute(
-            "SELECT COUNT(*) FROM referrals WHERE referrer_id = ? AND status = 'Verified'",
-            (referrer_id,),
-        )
-        verified_total = (await cur_v.fetchone())[0]
-
-        if req_cnt > 0 and verified_total % req_cnt == 0:
-            unlocked_now = True
-            await db.execute(
-                "UPDATE users SET free_executions = free_executions + ?, total_rewards_earned = total_rewards_earned + ? WHERE user_id = ?",
-                (reward_amt, reward_amt, referrer_id),
-            )
-        await db.commit()
-
-    try:
-        await call.message.edit_text(
-            (call.message.html_text or call.message.text or "") + "\n\n✅ <b>APPROVED BY ADMIN</b>",
-            reply_markup=None,
-        )
-    except Exception:
-        pass
-    await call.answer("✅ Referral approved!")
-
-    new_ref_disp = f"@{referred_uname}" if referred_uname else str(referred_uid)
-    verified_msg = (
-        "🎉 <b>REFERRAL VERIFIED</b>\n\n"
-        '<tg-emoji emoji-id="5445137435967126342">✅</tg-emoji> Your referral has been successfully reviewed and approved by the admin.\n\n'
-        f'<tg-emoji emoji-id="5445140257760639304">👤</tg-emoji> New Referral: {new_ref_disp}\n'
-        '<tg-emoji emoji-id="5447242579827523388">📌</tg-emoji> Status: Verified\n\n'
-        "Your referral progress has been updated.\n\n"
-        '<tg-emoji emoji-id="5445088739627924307">🚀</tg-emoji> Keep inviting to unlock more rewards!'
-    )
-    if unlocked_now:
-        verified_msg += f"\n\n🎁 <b>Reward Unlocked:</b> +{reward_label} (Free Execution Credit) has been added to your account!"
-    try:
-        await bot.send_message(referrer_id, verified_msg)
-    except Exception as e:
-        logger.warning(f"Failed to notify referrer {referrer_id}: {e}")
-
-
-@router.callback_query(F.data.startswith("ref_adm_reject_"))
-async def cb_ref_adm_reject(call: CallbackQuery) -> None:
-    if call.from_user.id not in ADMIN_IDS:
-        await call.answer("Unauthorized.", show_alert=True)
-        return
-    referred_uid = int(call.data.replace("ref_adm_reject_", ""))
-    async with aiosqlite.connect(DB_PATH) as db:
-        db.row_factory = aiosqlite.Row
-        cur = await db.execute("SELECT status FROM referrals WHERE referred_id = ?", (referred_uid,))
-        row = await cur.fetchone()
-        if not row:
-            await call.answer("Referral record not found.", show_alert=True)
-            return
-        if row["status"] != "Pending":
-            await call.answer(f"Already {row['status']}.", show_alert=True)
-            return
-        await db.execute("UPDATE referrals SET status = 'Rejected' WHERE referred_id = ?", (referred_uid,))
-        await db.commit()
-
-    try:
-        await call.message.edit_text(
-            (call.message.html_text or call.message.text or "") + "\n\n❌ <b>REJECTED BY ADMIN</b>",
-            reply_markup=None,
-        )
-    except Exception:
-        pass
-    await call.answer("❌ Referral rejected.")
-
-
-def _parse_referral_reward_instruction(raw_text: str) -> Optional[Tuple[int, int, str]]:
-    txt = (raw_text or "").strip()
-    if not txt:
-        return None
-
-    persian_digits = str.maketrans("۰۱۲۳۴۵۶۷۸۹٠١٢٣٤٥٦٧٨٩", "01234567890123456789")
-    norm = txt.translate(persian_digits)
-
-    word_map = {
-        "یک": "1", "یه": "1", "one": "1", "single": "1",
-        "دو": "2", "two": "2",
-        "سه": "3", "three": "3",
-        "چهار": "4", "four": "4",
-        "پنج": "5", "five": "5",
-        "شش": "6", "six": "6",
-        "هفت": "7", "seven": "7",
-        "هشت": "8", "eight": "8",
-        "نه": "9", "nine": "9",
-        "ده": "10", "ten": "10",
-        "پانزده": "15", "fifteen": "15",
-        "بیست": "20", "twenty": "20",
-        "سی": "30", "thirty": "30",
-        "پنجاه": "50", "fifty": "50",
-        "صد": "100", "hundred": "100",
-    }
-    tokens = re.split(r"(\W+)", norm)
-    norm_words = "".join(word_map.get(tok.lower(), tok) for tok in tokens)
-
-    m_en = re.search(
-        r"(?:invite|refer|every|for)?\s*(\d+)\s*(?:users?|referrals?|invites?|رفرال|دعوت|نفر|کاربر).*?(\d+)\s*(?:method\s*executions?|executions?|free\s*methods?|credits?|اجرا|متود|اکانت)",
-        norm_words,
-        re.IGNORECASE,
-    )
-    if m_en:
-        req_c = int(m_en.group(1))
-        rew_a = int(m_en.group(2))
-        if req_c > 0 and rew_a > 0:
-            label = f"{rew_a} Method Execution" if rew_a == 1 else f"{rew_a} Method Executions"
-            return req_c, rew_a, label
-
-    m_rev = re.search(
-        r"(\d+)\s*(?:method\s*executions?|executions?|free\s*methods?|credits?|اجرا|متود|اکانت).*?(?:for|per|every|با|به ازای|برای)\s*(\d+)\s*(?:users?|referrals?|invites?|رفرال|دعوت|نفر|کاربر)",
-        norm_words,
-        re.IGNORECASE,
-    )
-    if m_rev:
-        rew_a = int(m_rev.group(1))
-        req_c = int(m_rev.group(2))
-        if req_c > 0 and rew_a > 0:
-            label = f"{rew_a} Method Execution" if rew_a == 1 else f"{rew_a} Method Executions"
-            return req_c, rew_a, label
-
-    m_sep = re.fullmatch(r"\s*(\d+)\s*(?::|->|=>|=|-|/)\s*(\d+)\s*", norm_words)
-    if m_sep:
-        req_c = int(m_sep.group(1))
-        rew_a = int(m_sep.group(2))
-        if req_c > 0 and rew_a > 0:
-            label = f"{rew_a} Method Execution" if rew_a == 1 else f"{rew_a} Method Executions"
-            return req_c, rew_a, label
-
-    nums = [int(n) for n in re.findall(r"\d+", norm_words)]
-    has_ref_kw = bool(re.search(r"(?:user|referral|invite|رفرال|دعوت|نفر|کاربر)", norm_words, re.IGNORECASE))
-    has_rew_kw = bool(re.search(r"(?:method|execution|credit|free|reward|اجرا|متود|رایگان|جایزه|اکانت)", norm_words, re.IGNORECASE))
-    if len(nums) == 2 and has_ref_kw and has_rew_kw:
-        req_c, rew_a = nums[0], nums[1]
-        if req_c > 0 and rew_a > 0:
-            label = f"{rew_a} Method Execution" if rew_a == 1 else f"{rew_a} Method Executions"
-            return req_c, rew_a, label
-
-    return None
-
-
-@router.message(F.text == "Referral Settings")
-async def adm_referral_settings(message: Message) -> None:
-    if message.from_user.id not in ADMIN_IDS:
-        return
-    req_cnt = int(await get_setting("ref_required_count", "10") or "10")
-    reward_label = await get_setting("ref_reward_label", "1 Method Execution") or "1 Method Execution"
-
-    async with aiosqlite.connect(DB_PATH) as db:
-        tot_r = (await (await db.execute("SELECT COUNT(*) FROM referrals")).fetchone())[0]
-        ver_r = (await (await db.execute("SELECT COUNT(*) FROM referrals WHERE status = 'Verified'")).fetchone())[0]
-        pen_r = (await (await db.execute("SELECT COUNT(*) FROM referrals WHERE status = 'Pending'")).fetchone())[0]
-
-    text = (
-        '<tg-emoji emoji-id="5444887644964159628">🎁</tg-emoji> <b>REFERRAL SYSTEM MANAGEMENT</b>\n\n'
-        f'<tg-emoji emoji-id="5444989577422993015">👥</tg-emoji> Total Referrals: <b>{tot_r}</b>\n'
-        f'<tg-emoji emoji-id="5445371412900508977">✅</tg-emoji> Verified Referrals: <b>{ver_r}</b>\n'
-        f'<tg-emoji emoji-id="5445362436418859744">⏳</tg-emoji> Pending Approval: <b>{pen_r}</b>\n\n'
-        "━━━━━━━━━━━━━━\n"
-        f'<tg-emoji emoji-id="5447607759421863856">🎯</tg-emoji> <b>Current Reward Rule:</b>\n'
-        f"Invite <b>{req_cnt}</b> users and get <b>{reward_label}</b>\n"
-        "━━━━━━━━━━━━━━"
-    )
-    kb = InlineKeyboardMarkup(
-        inline_keyboard=[
-            [
-                make_inline_btn(
-                    "Change Referral Reward",
-                    callback_data="adm_ref_change_reward",
-                    emoji_id="5447298551841322535",
-                    style="primary",
-                )
-            ]
-        ]
-    )
-    await message.answer(text, reply_markup=kb)
-
-
-@router.callback_query(F.data == "adm_ref_change_reward")
-async def cb_adm_ref_change_reward(call: CallbackQuery, state: FSMContext) -> None:
-    if call.from_user.id not in ADMIN_IDS:
-        await call.answer("Unauthorized.", show_alert=True)
-        return
-    await state.set_state(AdminStates.waiting_ref_reward_input)
-    await call.message.answer(
-        '<tg-emoji emoji-id="5447607759421863856">🎁</tg-emoji> <b>تنظیم جایزه رفرال</b>\n\n'
-        "لطفاً مشخص کنید کاربر با آوردن <b>چند رفرال</b> چه مقدار <b>اعتبار رایگان اجرای متود</b> دریافت کند:\n\n"
-        "مثال‌ها:\n"
-        "• <code>با آوردن 10 رفرال، 1 اجرای متود رایگان</code>\n"
-        "• <code>Invite 5 users and get 1 Method Execution</code>\n"
-        "• <code>15 رفرال = 2 اجرای رایگان</code>"
-    )
-    await call.answer()
-
-
-@router.message(AdminStates.waiting_ref_reward_input)
-async def st_adm_ref_reward_input(message: Message, state: FSMContext) -> None:
-    if message.from_user.id not in ADMIN_IDS:
-        return
-    raw = (message.text or "").strip()
-    if raw.lower() in ("/cancel", "cancel", "لغو"):
-        await state.clear()
-        await message.answer("❌ لغو شد.")
-        return
-
-    parsed = _parse_referral_reward_instruction(raw)
-    if not parsed:
-        await message.answer(
-            "⚠️ <b>متوجه نشدم دقیقاً چه تعداد رفرال و چه جایزه‌ای مدنظرتان است!</b>\n\n"
-            "لطفاً واضح‌تر بنویسید که:\n"
-            "1️⃣ کاربر <b>چند نفر</b> باید دعوت کند؟\n"
-            "2️⃣ پس از آن <b>چند اجرای متود رایگان</b> جایزه بگیرد؟\n\n"
-            "مثال واضح: <code>با 10 رفرال، 1 اجرای متود رایگان بگیرد</code>"
-        )
-        return
-
-    req_cnt, reward_amt, reward_label = parsed
-    await state.update_data(
-        pending_ref_req=req_cnt,
-        pending_ref_amt=reward_amt,
-        pending_ref_label=reward_label,
-    )
-    await state.set_state(AdminStates.waiting_ref_reward_confirm)
-
-    preview_text = (
-        '<tg-emoji emoji-id="5447588260270341594">🔍</tg-emoji> <b>پیش‌نمایش و تایید تنظیمات جدید رفرال</b>\n\n'
-        f"👥 <b>تعداد رفرال موردنیاز:</b> <code>{req_cnt}</code> نفر\n"
-        f"🎁 <b>جایزه کاربر:</b> <code>{reward_amt}</code> اجرای متود رایگان ({reward_label})\n\n"
-        f"📢 <b>متن نمایشی در پنل کاربر:</b>\n"
-        f"<code>Reward System: Invite {req_cnt} users and get {reward_label}</code>\n\n"
-        "آیا این تغییر را تایید می‌کنید؟"
-    )
-    kb = InlineKeyboardMarkup(
-        inline_keyboard=[
-            [
-                make_inline_btn("✅ تایید و ذخیره", callback_data="adm_ref_confirm_yes", style="success"),
-                make_inline_btn("✏️ ویرایش مجدد", callback_data="adm_ref_confirm_edit", style="primary"),
-            ],
-            [
-                make_inline_btn("❌ لغو", callback_data="adm_ref_confirm_no", style="danger"),
-            ],
-        ]
-    )
-    await message.answer(preview_text, reply_markup=kb)
-
-
-@router.callback_query(F.data == "adm_ref_confirm_yes")
-async def cb_adm_ref_confirm_yes(call: CallbackQuery, state: FSMContext) -> None:
-    if call.from_user.id not in ADMIN_IDS:
-        await call.answer("Unauthorized.", show_alert=True)
-        return
-    data = await state.get_data()
-    req_cnt = int(data.get("pending_ref_req") or 0)
-    reward_amt = int(data.get("pending_ref_amt") or 0)
-    reward_label = str(data.get("pending_ref_label") or "")
-
-    if req_cnt <= 0 or reward_amt <= 0 or not reward_label:
-        await state.clear()
-        await call.answer("اطلاعات منقضی شده است، دوباره تلاش کنید.", show_alert=True)
-        return
-
-    await set_setting("ref_required_count", str(req_cnt))
-    await set_setting("ref_reward_amount", str(reward_amt))
-    await set_setting("ref_reward_label", reward_label)
-    await state.clear()
-
-    await call.message.edit_text(
-        '<tg-emoji emoji-id="5445163158526261598">✅</tg-emoji> <b>تغییرات جایزه رفرال با موفقیت ذخیره و فعال شد!</b>\n\n'
-        f"🎯 قانون جدید: <b>Invite {req_cnt} users and get {reward_label}</b>",
-        reply_markup=None,
-    )
-    await call.answer("✅ ذخیره شد!")
-
-
-@router.callback_query(F.data == "adm_ref_confirm_edit")
-async def cb_adm_ref_confirm_edit(call: CallbackQuery, state: FSMContext) -> None:
-    if call.from_user.id not in ADMIN_IDS:
-        await call.answer("Unauthorized.", show_alert=True)
-        return
-    await state.set_state(AdminStates.waiting_ref_reward_input)
-    await call.message.edit_text(
-        "✏️ لطفاً مقدار جدید رفرال و جایزه را دوباره ارسال کنید:\n"
-        "مثال: <code>با 8 رفرال، 1 اجرای متود رایگان</code>",
-        reply_markup=None,
-    )
-    await call.answer()
-
-
-@router.callback_query(F.data == "adm_ref_confirm_no")
-async def cb_adm_ref_confirm_no(call: CallbackQuery, state: FSMContext) -> None:
-    await state.clear()
-    await call.message.edit_text("❌ تغییر جایزه رفرال لغو شد.", reply_markup=None)
-    await call.answer("لغو شد.")
-
-
 # ==============================================================================
 # STRICT PRIVATE-CHAT-ONLY GUARD (100% blocks all Groups, Supergroups & Channels)
 # ==============================================================================
@@ -8738,7 +7631,6 @@ async def main() -> None:
     dp.include_router(router)
     logger.info("Starting bot polling...")
     _install_strict_private_guards(dp, bot)
-    asyncio.create_task(_gib_monitor_loop())
     await dp.start_polling(bot)
 
 
