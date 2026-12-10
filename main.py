@@ -1,23 +1,30 @@
 import asyncio
-import shutil
 import base64
+import email as _email_lib
+import email.utils as _email_utils
+import html as _html
+import imaplib
 import io
 import json
 import logging
 import os
 import random
 import re
+import shutil
 import smtplib
 import ssl
 import string
 import tempfile
 import time
-from datetime import datetime
+from datetime import datetime, timedelta, timezone
 from email.message import EmailMessage
 from typing import Any, Dict, List, Optional, Tuple
+from urllib.parse import quote
 
 import aiohttp
 import aiosqlite
+import qrcode
+from PIL import Image, ImageDraw, ImageFont
 from aiogram import Bot, Dispatcher, F, Router
 from aiogram.client.default import DefaultBotProperties
 from aiogram.enums import ParseMode
@@ -75,6 +82,30 @@ TON_WALLET = "UQDRq2eO-YsLS5_7yXC7-P-kmHTInMGFmtWEHd04n-mKTyqg"
 USDT_BEP20_WALLET = "0xd9e224915367564dEdd26Fc0761D4C50e6F73638"
 USDT_BEP20_CONTRACT = "0x55d398326f99059fF775485246999027B3197955"
 BSCSCAN_API_KEY = os.getenv("BSCSCAN_API_KEY", "")  # Set your BscScan API key here
+
+UPI_ID = os.getenv("UPI_ID", "devanshsingh31@fam")
+UPI_PAYEE_NAME = os.getenv("UPI_PAYEE_NAME", "Ranjeet Singh")
+UPI_GMAIL_USER = os.getenv("UPI_GMAIL_USER") or os.getenv("GMAIL_USER") or "haiu38716@gmail.com"
+UPI_GMAIL_PASS = os.getenv("UPI_GMAIL_PASS") or os.getenv("GMAIL_PASS") or "yfmimuuvmhrskxed"
+UPI_DEFAULT_USD_RATE = float(os.getenv("USDT_RATE", "95.0"))
+_upi_env_senders = os.getenv("ALLOWED_UPI_SENDERS", "").strip()
+UPI_ALLOWED_SENDERS = (
+    [s.strip().lower() for s in _upi_env_senders.split(",") if s.strip()]
+    if _upi_env_senders
+    else [
+        "no-reply@famapp.in",
+        "@famapp.in",
+        "noreply@fampay.in",
+        "@fampay.in",
+        "@paytm.com",
+        "@axisbank.com",
+        "@sbi.co.in",
+        "@icicibank.com",
+        "@hdfcbank.net",
+        "@kotak.com",
+        "@indusind.com",
+    ]
+)
 
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 DB_PATH = os.path.join(BASE_DIR, "service_bot.db")
@@ -179,7 +210,8 @@ I18N: Dict[str, Dict[str, str]] = {
             "Please select your preferred payment method to add funds to your account.\n\n"
             "Available payment methods:\n\n"
             "TON – Pay using Toncoin (TON).\n"
-            "🔹 USDT – Pay using Tether (USDT).\n\n"
+            "🔹 USDT – Pay using Tether (USDT).\n"
+            "🇮🇳 UPI – Pay instantly using UPI / FamPay (Auto Verify).\n\n"
             "Select your preferred payment method below."
         ),
         "ask_usd_amount": "💵 Please specify how many USD you would like to add to your balance (e.g., <code>1</code> or <code>5.5</code>):",
@@ -286,7 +318,8 @@ I18N: Dict[str, Dict[str, str]] = {
             "<tg-emoji emoji-id=\"5447319442562251569\">💰</tg-emoji> <b>انتخاب روش پرداخت</b>\n\n"
             "روش پرداخت موردنظر خود را برای افزایش موجودی انتخاب کنید:\n\n"
             "TON – پرداخت با Toncoin (TON).\n"
-            "🔹 USDT – پرداخت با Tether (USDT - BEP20)."
+            "🔹 USDT – پرداخت با Tether (USDT - BEP20).\n"
+            "🇮🇳 UPI – پرداخت خودکار با UPI (هند)."
         ),
         "ask_usd_amount": "💵 لطفاً مبلغ موردنظر به دلار (USD) را وارد کنید (مثلاً <code>1</code> یا <code>2.5</code>):",
         "payment_success": (
@@ -391,7 +424,8 @@ I18N: Dict[str, Dict[str, str]] = {
             "<tg-emoji emoji-id=\"5447319442562251569\">💰</tg-emoji> <b>选择支付方式</b>\n\n"
             "请选择您偏好的充值方式：\n\n"
             "TON – 使用 Toncoin (TON) 支付。\n"
-            "🔹 USDT – 使用 Tether (USDT - BEP20) 支付。"
+            "🔹 USDT – 使用 Tether (USDT - BEP20) 支付。\n"
+            "🇮🇳 UPI – 使用 UPI / FamPay 自动验证支付。"
         ),
         "ask_usd_amount": "💵 请输入您要充值的美元金额（例如 <code>1</code> 或 <code>5</code>）：",
         "payment_success": (
@@ -498,7 +532,8 @@ I18N: Dict[str, Dict[str, str]] = {
             "Selecione o método de pagamento preferido para adicionar saldo à sua conta.\n\n"
             "Métodos disponíveis:\n\n"
             "TON – Pagar usando Toncoin (TON).\n"
-            "🔹 USDT – Pagar usando Tether (USDT - BEP20).\n\n"
+            "🔹 USDT – Pagar usando Tether (USDT - BEP20).\n"
+            "🇮🇳 UPI – Pagar via UPI / FamPay (Verificação Automática).\n\n"
             "Selecione abaixo o método desejado."
         ),
         "ask_usd_amount": "💵 Informe quantos dólares (USD) deseja adicionar ao seu saldo (ex.: <code>1</code> ou <code>5.5</code>):",
@@ -682,6 +717,17 @@ async def init_db() -> None:
                 status TEXT NOT NULL, -- 'Completed', 'Pending', 'Failed'
                 tx_hash TEXT DEFAULT '',
                 memo TEXT DEFAULT '',
+                created_at TEXT NOT NULL
+            )
+            """
+        )
+        await db.execute(
+            """
+            CREATE TABLE IF NOT EXISTS upi_claims (
+                claim_key TEXT PRIMARY KEY,
+                user_id INTEGER NOT NULL,
+                amount_inr REAL NOT NULL,
+                amount_usd REAL NOT NULL,
                 created_at TEXT NOT NULL
             )
             """
@@ -956,6 +1002,8 @@ class UserStates(StatesGroup):
     waiting_ton_hash = State()
     waiting_usdt_usd = State()
     waiting_usdt_hash = State()
+    waiting_upi_inr = State()
+    waiting_upi_utr = State()
 
     waiting_support_msg = State()
     waiting_admin_reply_text = State()
@@ -1635,6 +1683,291 @@ async def verify_usdt_bep20_tx(tx_hash: str, expected_usdt: float) -> Tuple[bool
     except Exception as e:
         logger.error(f"BSC RPC verification error: {e}")
         return False, f"Error verifying transaction: {last_err}"
+
+
+# ==============================================================================
+# AUTO UPI PAYMENT (FAMPAY / GMAIL IMAP VERIFICATION & QR GENERATOR)
+# ==============================================================================
+async def get_usd_to_inr_rate() -> float:
+    """Return USD/USDT to INR rate from admin setting or live market feed with safe fallback."""
+    try:
+        custom = (await get_setting("upi_usd_rate", "")).strip()
+        if custom:
+            val = float(custom)
+            if 50.0 <= val <= 200.0:
+                return val
+    except Exception:
+        pass
+
+    urls = [
+        ("https://api.coingecko.com/api/v3/simple/price?ids=tether&vs_currencies=inr", ("tether", "inr")),
+        ("https://open.er-api.com/v6/latest/USD", ("rates", "INR")),
+    ]
+    try:
+        async with aiohttp.ClientSession() as session:
+            for url, keys in urls:
+                try:
+                    async with session.get(url, timeout=aiohttp.ClientTimeout(total=8)) as resp:
+                        if resp.status == 200:
+                            data = await resp.json()
+                            raw = float(data.get(keys[0], {}).get(keys[1], 0) or 0)
+                            if 75.0 <= raw <= 130.0:
+                                return round(raw, 2)
+                except Exception:
+                    continue
+    except Exception as e:
+        logger.warning(f"Failed to fetch live USD/INR rate: {e}")
+    return UPI_DEFAULT_USD_RATE
+
+
+def build_upi_payment_url(
+    upi_id: str,
+    payee_name: str,
+    amount: float = 0.0,
+    order_ref: str = "",
+) -> str:
+    """Construct an RFC-compliant UPI payment deep link."""
+    clean_id = quote(upi_id.strip(), safe="")
+    clean_pn = quote(payee_name.strip(), safe="")
+    clean_ref = quote(str(order_ref).strip(), safe="")
+    amt_str = f"{float(amount):.2f}"
+    return f"upi://pay?pa={clean_id}&pn={clean_pn}&am={amt_str}&cu=INR&tn={clean_ref}&tr={clean_ref}"
+
+
+def _get_upi_qr_fonts() -> Tuple[Any, Any, Any, bool]:
+    """Load system TTF fonts for the UPI QR card with safe fallback."""
+    for candidate_bd, candidate_reg in [
+        ("/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf", "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf"),
+        ("arialbd.ttf", "arial.ttf"),
+    ]:
+        try:
+            f_title = ImageFont.truetype(candidate_bd, 42)
+            f_sub = ImageFont.truetype(candidate_reg, 26)
+            f_small = ImageFont.truetype(candidate_reg, 20)
+            return f_title, f_sub, f_small, True
+        except Exception:
+            continue
+    default_f = ImageFont.load_default()
+    return default_f, default_f, default_f, False
+
+
+def generate_upi_qr_png_bytes(
+    upi_url: str,
+    amount: float = 0.0,
+    user_id: int = 0,
+    order_ref: str = "",
+) -> bytes:
+    """Generate a high-contrast PNG UPI QR card matching Tgbitz-ok layout."""
+    qr = qrcode.QRCode(
+        version=None,
+        error_correction=qrcode.constants.ERROR_CORRECT_M,
+        box_size=10,
+        border=4,
+    )
+    qr.add_data(upi_url)
+    qr.make(fit=True)
+    qr_img = qr.make_image(fill_color="black", back_color="white").convert("RGB")
+    qr_w, qr_h = qr_img.size
+
+    bg_w, bg_h = 700, 850
+    canvas = Image.new("RGB", (bg_w, bg_h), "white")
+    draw = ImageDraw.Draw(canvas)
+    f_title, f_sub, f_small, has_ttf = _get_upi_qr_fonts()
+
+    amt_text = f"Payment of \u20b9{amount:.2f}" if amount and amount > 0 else "Scan to Pay via UPI"
+    sub_text = f"User ID: {user_id}" if user_id else f"Ref: {order_ref}"
+
+    if has_ttf:
+        draw.text((bg_w / 2, 80), amt_text, fill="black", font=f_title, anchor="mm")
+        draw.text((bg_w / 2, 135), sub_text, fill="#4A5568", font=f_sub, anchor="mm")
+    else:
+        draw.text((bg_w / 2 - 120, 60), amt_text, fill="black", font=f_title)
+        draw.text((bg_w / 2 - 100, 115), sub_text, fill="#4A5568", font=f_sub)
+
+    qr_x = (bg_w - qr_w) // 2
+    qr_y = 190
+    canvas.paste(qr_img, (qr_x, qr_y))
+
+    footer_text1 = "Scan with Any UPI App (Paytm / PhonePe / GPay / FamPay)"
+    footer_text2 = "After payment, tap I've Paid and enter your UTR / FMP ID."
+
+    if has_ttf:
+        draw.text((bg_w / 2, qr_y + qr_h + 50), footer_text1, fill="black", font=f_sub, anchor="mm")
+        draw.text((bg_w / 2, qr_y + qr_h + 95), footer_text2, fill="#718096", font=f_small, anchor="mm")
+    else:
+        draw.text((bg_w / 2 - 180, qr_y + qr_h + 40), footer_text1, fill="black", font=f_sub)
+        draw.text((bg_w / 2 - 160, qr_y + qr_h + 80), footer_text2, fill="#718096", font=f_small)
+
+    buf = io.BytesIO()
+    canvas.save(buf, format="PNG", optimize=True)
+    return buf.getvalue()
+
+
+def _is_valid_upi_ref(ref: str) -> bool:
+    """Validate payment reference format: 12-digit numeric UTR or genuine FMP reference."""
+    if not ref:
+        return False
+    if re.fullmatch(r"\d{12}", ref):
+        return True
+    if re.fullmatch(r"FMP[A-Za-z0-9]{6,24}", ref, re.IGNORECASE):
+        return True
+    return False
+
+
+def _sync_imap_upi_check(query_ref: str, expected_amount: Optional[float] = None) -> Dict[str, Any]:
+    """
+    Synchronous Gmail IMAP check for genuine FamPay/UPI credit notifications.
+    Strictly verifies sender domain, DKIM pass, 2-hour freshness, exact UTR/FMP match, and amount.
+    """
+    clean_ref = str(query_ref).strip()
+    if not _is_valid_upi_ref(clean_ref):
+        return {
+            "status": "not_found",
+            "error": "Invalid payment reference format. Enter a 12-digit UTR or FamPay FMP ID.",
+        }
+
+    gmail_user = os.getenv("UPI_GMAIL_USER") or os.getenv("GMAIL_USER") or os.getenv("UPI_EMAIL") or UPI_GMAIL_USER
+    if gmail_user and "@gmail" in gmail_user and not gmail_user.endswith("@gmail.com"):
+        gmail_user = gmail_user.split("@")[0] + "@gmail.com"
+    gmail_pass = os.getenv("UPI_GMAIL_PASS") or os.getenv("GMAIL_PASS") or os.getenv("UPI_EMAIL_PASS") or UPI_GMAIL_PASS
+    if not gmail_user or not gmail_pass:
+        logger.warning("UPI Gmail verification credentials not configured.")
+        return {"status": "error", "error": "UPI verification service is not configured."}
+
+    m = None
+    try:
+        m = imaplib.IMAP4_SSL("imap.gmail.com", timeout=15)
+        m.login(gmail_user, gmail_pass)
+        m.select("INBOX")
+
+        since_str = (datetime.now(timezone.utc) - timedelta(days=1)).strftime("%d-%b-%Y")
+        ids: List[bytes] = []
+        for sender_addr_q in ("no-reply@famapp.in", "noreply@fampay.in"):
+            status, msgs = m.search(None, "FROM", f'"{sender_addr_q}"', "SINCE", since_str)
+            if status == "OK" and msgs and msgs[0]:
+                ids.extend(msgs[0].split())
+
+        # Deduplicate preserving chronological order and inspect newest first (bounded)
+        seen_ids = set()
+        unique_ids: List[bytes] = []
+        for mid in ids:
+            if mid not in seen_ids:
+                seen_ids.add(mid)
+                unique_ids.append(mid)
+
+        for mid in reversed(unique_ids[-60:]):
+            _, data = m.fetch(mid, "(RFC822)")
+            if not data or not data[0] or not isinstance(data[0], tuple):
+                continue
+
+            msg = _email_lib.message_from_bytes(data[0][1])
+            raw_from = msg.get("From", "")
+            _, from_addr = _email_utils.parseaddr(raw_from)
+            sender_addr = from_addr.lower().strip()
+            sender_domain = sender_addr.split("@")[-1] if "@" in sender_addr else ""
+
+            if not any(
+                sender_addr == s.lower() or (s.startswith("@") and sender_domain == s[1:].lower())
+                for s in UPI_ALLOWED_SENDERS
+            ):
+                logger.warning(f"Rejected UPI notification from unauthorized sender: {sender_addr}")
+                continue
+
+            auth_results = str(msg.get("Authentication-Results", "")).lower()
+            if not auth_results or "dkim=pass" not in auth_results or "dkim=fail" in auth_results or "spf=fail" in auth_results:
+                logger.warning(f"Skipping UPI email lacking verified dkim=pass: {auth_results}")
+                continue
+
+            date_hdr = msg.get("Date")
+            if not date_hdr:
+                continue
+            try:
+                email_dt = _email_utils.parsedate_to_datetime(date_hdr)
+                now = datetime.now(timezone.utc)
+                age = now - email_dt.astimezone(timezone.utc)
+                if age > timedelta(hours=2) or age < timedelta(minutes=-10):
+                    continue
+            except Exception:
+                continue
+
+            body = ""
+            if msg.is_multipart():
+                for part in msg.walk():
+                    if part.get_content_type() in ("text/plain", "text/html"):
+                        try:
+                            payload = part.get_payload(decode=True)
+                            if payload is not None:
+                                body += payload.decode(part.get_content_charset() or "utf-8", errors="ignore") + "\n"
+                        except Exception:
+                            pass
+            else:
+                try:
+                    payload = msg.get_payload(decode=True)
+                    if payload is not None:
+                        body = payload.decode(msg.get_content_charset() or "utf-8", errors="ignore")
+                except Exception:
+                    pass
+
+            if not re.search(rf"\b{re.escape(clean_ref)}\b", body, re.IGNORECASE):
+                continue
+
+            m_utr = re.search(r"UTR[:\s]*(\d{12})\b", body, re.IGNORECASE)
+            found_utr = m_utr.group(1) if m_utr else (clean_ref if re.fullmatch(r"\d{12}", clean_ref) else "")
+
+            m_fmp = re.search(r"\b(FMP[A-Za-z0-9]+)\b", body, re.IGNORECASE)
+            found_fmp = m_fmp.group(1) if m_fmp else ""
+
+            m_amt = re.search(
+                r"(?:(?:has\s+been|was|is)\s+credited\s+(?:with|by)?|credited\s+(?:with|by)?|received\s*(?:payment\s*(?:of|for)?|amount\s*(?:of)?)?)\s*[:\s]*[₹Rs\.\s]*([\d,]+(?:\.\d{1,2})?)",
+                body,
+                re.IGNORECASE,
+            )
+            if not m_amt:
+                m_amt = re.search(
+                    r"[₹Rs\.]\s*([\d,]+(?:\.\d{1,2})?)\s*(?:(?:has\s+been|was)?\s*(?:credited|received))",
+                    body,
+                    re.IGNORECASE,
+                )
+            raw_amt_str = m_amt.group(1).replace(",", "") if m_amt else "0.0"
+            try:
+                parsed_amt = float(raw_amt_str)
+            except (ValueError, TypeError):
+                parsed_amt = 0.0
+
+            if parsed_amt <= 0:
+                continue
+
+            if expected_amount is not None and expected_amount > 0 and parsed_amt < float(expected_amount):
+                logger.warning(f"UPI underpayment rejected: verified ₹{parsed_amt}, expected ₹{expected_amount} for {clean_ref}")
+                return {"status": "underpaid", "amount": parsed_amt, "expected": expected_amount}
+
+            return {
+                "status": "found",
+                "utr": found_utr or clean_ref,
+                "transaction_id": found_fmp or clean_ref,
+                "amount": parsed_amt,
+                "date_time": date_hdr,
+                "source": "gmail_imap",
+            }
+
+        return {"status": "not_found"}
+    except Exception as e:
+        logger.error(f"Error in _sync_imap_upi_check: {e}")
+        return {"status": "error", "error": str(e)}
+    finally:
+        if m:
+            try:
+                m.logout()
+            except Exception:
+                pass
+
+
+async def verify_upi_payment(query_ref: str, expected_amount: Optional[float] = None) -> Dict[str, Any]:
+    """Asynchronously verify UPI payment via Gmail IMAP."""
+    clean_ref = str(query_ref).strip()
+    if not clean_ref:
+        return {"status": "not_found"}
+    return await asyncio.to_thread(_sync_imap_upi_check, clean_ref, expected_amount)
 
 
 def format_impersonation_email_body(template_body: str, usernames: List[str]) -> str:
@@ -5776,7 +6109,10 @@ async def _send_payment_methods(msg: Message, lang: str, edit: bool = False) -> 
             [
                 make_inline_btn("TON", callback_data="pay_ton", style="success"),
                 make_inline_btn("USDT", callback_data="pay_usdt", style="primary"),
-            ]
+            ],
+            [
+                make_inline_btn("🇮🇳 UPI (Auto)", callback_data="pay_upi", style="success"),
+            ],
         ]
     )
     txt = t(lang, "choose_payment_method")
@@ -6059,6 +6395,266 @@ async def st_usdt_hash(message: Message, state: FSMContext) -> None:
     await message.answer(
         t(lang, "payment_success", amount=f"{expected_usdt:g}", method="USDT")
     )
+
+
+@router.callback_query(F.data == "pay_upi")
+async def cb_pay_upi(call: CallbackQuery, state: FSMContext) -> None:
+    rate = await get_usd_to_inr_rate()
+    await state.set_state(UserStates.waiting_upi_inr)
+    await state.update_data(upi_rate=rate)
+    await call.message.answer(
+        "🇮🇳 <b>Auto UPI Payment (FamPay / All UPI Apps)</b>\n\n"
+        "💰 Please enter the amount in <b>INR (₹)</b> you want to deposit (Min: <code>₹10</code>, e.g. <code>50</code> or <code>100</code>):\n\n"
+        f"💱 Current Rate: <b>1 USD = ₹{rate:.2f}</b>"
+    )
+    await call.answer()
+
+
+@router.message(UserStates.waiting_upi_inr)
+async def st_upi_inr(message: Message, state: FSMContext) -> None:
+    raw = (message.text or "").strip().replace("₹", "").replace(",", "")
+    try:
+        inr_amt = round(float(raw), 2)
+    except ValueError:
+        await message.answer("❌ Invalid amount. Please enter a valid INR amount (Min: ₹10).")
+        return
+    if inr_amt < 10.0 or inr_amt > 100000.0:
+        await message.answer("❌ Amount must be between <b>₹10</b> and <b>₹100,000</b>.")
+        return
+
+    data = await state.get_data()
+    rate = float(data.get("upi_rate") or 0.0)
+    if rate <= 0:
+        rate = await get_usd_to_inr_rate()
+    usd_amt = round(inr_amt / rate, 2)
+    if usd_amt <= 0:
+        await message.answer("❌ INR amount too small to credit USD balance.")
+        return
+
+    uid = message.from_user.id
+    order_ref = f"UPI-{uid}-{int(time.time())}"
+    upi_url = build_upi_payment_url(UPI_ID, UPI_PAYEE_NAME, inr_amt, order_ref)
+    qr_png_bytes = await asyncio.to_thread(generate_upi_qr_png_bytes, upi_url, inr_amt, uid, order_ref)
+    photo_file = BufferedInputFile(qr_png_bytes, filename="upi_payment_qr.png")
+
+    await state.update_data(upi_inr=inr_amt, upi_usd=usd_amt, upi_ref=order_ref, upi_rate=rate)
+    await add_transaction(
+        uid,
+        message.from_user.username or "",
+        usd_amt,
+        "UPI",
+        "Pending",
+        tx_hash="",
+        memo=f"{order_ref}|{inr_amt:.2f}",
+    )
+
+    kb = InlineKeyboardMarkup(
+        inline_keyboard=[
+            [
+                _make_copy_btn("📋 Copy UPI ID", UPI_ID, "ton_copy_noop"),
+                _make_copy_btn("📋 Copy Amount", f"{inr_amt:g}", "ton_copy_noop"),
+            ],
+            [
+                make_inline_btn("I've Paid", callback_data="upi_paid_btn", emoji_id="5447298551841322535", style="success"),
+                make_inline_btn("Cancel", callback_data="upi_cancel_pay", emoji_id="5447647474984449520", style="danger"),
+            ],
+        ]
+    )
+    caption = (
+        "📲 <b>Auto UPI Payment Invoice</b>\n\n"
+        f"🏦 <b>UPI ID:</b> <code>{UPI_ID}</code>\n"
+        f"👤 <b>Payee:</b> <b>{_html.escape(UPI_PAYEE_NAME)}</b>\n"
+        f"💵 <b>Pay Exact Amount:</b> <b>₹{inr_amt:g}</b>\n"
+        f"💰 <b>Wallet Credit:</b> <b>${usd_amt:.2f}</b> (1 USD = ₹{rate:.2f})\n"
+        f"🧾 <b>Ref:</b> <code>{order_ref}</code>\n\n"
+        "1. Scan the QR code or copy the UPI ID above and pay the exact INR amount.\n"
+        "2. After payment completes, tap <b>I've Paid</b> and submit your 12-digit UTR or FamPay <code>FMPIB...</code> Transaction ID."
+    )
+    await message.answer_photo(photo=photo_file, caption=caption, reply_markup=kb)
+
+
+@router.callback_query(F.data == "upi_cancel_pay")
+async def cb_upi_cancel(call: CallbackQuery, state: FSMContext) -> None:
+    await state.clear()
+    try:
+        await call.message.delete()
+    except Exception:
+        pass
+    await call.answer("Payment cancelled.")
+
+
+@router.callback_query(F.data == "upi_paid_btn")
+async def cb_upi_paid(call: CallbackQuery, state: FSMContext) -> None:
+    await state.set_state(UserStates.waiting_upi_utr)
+    await call.message.answer(
+        "📝 <b>Enter UTR / Transaction ID</b>\n\n"
+        "• If you paid via <b>FamPay</b>, enter the Transaction ID starting with <code>FMP</code> (e.g., <code>FMPIB5505640099</code>).\n"
+        "• For other UPI apps (PhonePe, Paytm, GPay, BHIM), enter the 12-digit <b>UTR</b> number.\n\n"
+        "Send your UTR / Transaction ID below:"
+    )
+    await call.answer()
+
+
+@router.message(UserStates.waiting_upi_utr)
+async def st_upi_utr(message: Message, state: FSMContext) -> None:
+    utr_input = (message.text or "").strip()
+    uid = message.from_user.id
+    user = await ensure_user(uid, message.from_user.username or "")
+    lang = user.get("lang") or "en"
+    data = await state.get_data()
+
+    inr_amt = float(data.get("upi_inr") or 0.0)
+    usd_amt = float(data.get("upi_usd") or 0.0)
+    order_ref = str(data.get("upi_ref") or "").strip()
+
+    # Recover latest pending UPI invoice from DB if FSM state was cleared on restart
+    if inr_amt <= 0 or usd_amt <= 0:
+        async with aiosqlite.connect(DB_PATH) as db:
+            db.row_factory = aiosqlite.Row
+            cur = await db.execute(
+                "SELECT amount, memo FROM transactions WHERE user_id = ? AND method = 'UPI' AND status = 'Pending' ORDER BY id DESC LIMIT 1",
+                (uid,),
+            )
+            prow = await cur.fetchone()
+            if prow:
+                usd_amt = float(prow["amount"] or 0.0)
+                memo_val = str(prow["memo"] or "").strip()
+                if "|" in memo_val:
+                    ref_part, inr_part = memo_val.rsplit("|", 1)
+                    order_ref = order_ref or ref_part
+                    try:
+                        inr_amt = float(inr_part)
+                    except ValueError:
+                        inr_amt = 0.0
+                if inr_amt <= 0 and usd_amt > 0:
+                    rate = await get_usd_to_inr_rate()
+                    inr_amt = round(usd_amt * rate, 2)
+
+    if inr_amt <= 0 or usd_amt <= 0:
+        await state.clear()
+        await message.answer("❌ No pending UPI invoice found. Please start a new Add Funds → UPI payment.")
+        return
+
+    if not _is_valid_upi_ref(utr_input):
+        await message.answer("❌ Invalid UTR / Transaction ID format. Please send a valid 12-digit UTR or FamPay ID (<code>FMPIB...</code>).")
+        return
+
+    norm_input = utr_input.upper()
+    async with aiosqlite.connect(DB_PATH) as db:
+        cur = await db.execute(
+            "SELECT 1 FROM upi_claims WHERE claim_key IN (?, ?) LIMIT 1",
+            (f"UTR:{norm_input}", f"FMP:{norm_input}"),
+        )
+        if await cur.fetchone():
+            await state.clear()
+            await message.answer("❌ This UTR / Transaction ID has already been used.")
+            return
+        cur2 = await db.execute(
+            "SELECT COUNT(*) FROM transactions WHERE status = 'Completed' AND LOWER(tx_hash) = LOWER(?)",
+            (utr_input,),
+        )
+        dup_tx = await cur2.fetchone()
+        if dup_tx and dup_tx[0] > 0:
+            await state.clear()
+            await message.answer("❌ This UTR / Transaction ID has already been used.")
+            return
+
+    wait_msg = await message.answer("🔄 Verifying your UPI payment, please wait...")
+    res = await verify_upi_payment(utr_input, expected_amount=inr_amt)
+
+    status = res.get("status")
+    if status == "underpaid":
+        paid_v = float(res.get("amount") or 0.0)
+        await wait_msg.edit_text(
+            f"❌ Payment verification failed: Paid amount (<b>₹{paid_v:.2f}</b>) is less than required (<b>₹{inr_amt:.2f}</b>)."
+        )
+        await state.clear()
+        return
+
+    if status == "error":
+        await wait_msg.edit_text(f"❌ Verification temporarily unavailable: <code>{_html.escape(str(res.get('error', 'Error')))}</code>")
+        return
+
+    if status != "found":
+        await add_transaction(uid, message.from_user.username or "", usd_amt, "UPI", "Failed", tx_hash=utr_input, memo=order_ref)
+        await wait_msg.edit_text(
+            "❌ <b>Payment not found!</b>\n\n"
+            "Please wait 10–30 seconds after paying, verify your 12-digit UTR or FamPay <code>FMPIB...</code> ID, and try sending it again."
+        )
+        return
+
+    found_utr = str(res.get("utr") or "").strip()
+    found_txnid = str(res.get("transaction_id") or "").strip()
+    verified_inr = float(res.get("amount") or 0.0)
+    if verified_inr <= 0 or verified_inr < inr_amt:
+        await wait_msg.edit_text("❌ Payment verification rejected: Verified amount does not match invoice.")
+        await state.clear()
+        return
+
+    # Build canonical claim keys for BOTH UTR and FMP ID so the same receipt cannot be claimed twice
+    claim_keys: List[str] = []
+    if re.fullmatch(r"\d{12}", found_utr):
+        claim_keys.append(f"UTR:{found_utr.upper()}")
+    elif found_utr:
+        claim_keys.append(f"FMP:{found_utr.upper()}")
+    if found_txnid and found_txnid.upper() != found_utr.upper():
+        prefix = "UTR:" if re.fullmatch(r"\d{12}", found_txnid) else "FMP:"
+        claim_keys.append(f"{prefix}{found_txnid.upper()}")
+    if not claim_keys:
+        claim_keys.append(f"FMP:{norm_input}")
+
+    now_str = datetime.utcnow().strftime("%Y-%m-%d %H:%M:%S")
+    final_ref = found_utr or found_txnid or utr_input
+
+    try:
+        async with aiosqlite.connect(DB_PATH) as db:
+            for ck in claim_keys:
+                await db.execute(
+                    "INSERT INTO upi_claims (claim_key, user_id, amount_inr, amount_usd, created_at) VALUES (?, ?, ?, ?, ?)",
+                    (ck, uid, verified_inr, usd_amt, now_str),
+                )
+            await db.execute("UPDATE users SET balance = balance + ? WHERE user_id = ?", (usd_amt, uid))
+            await db.commit()
+    except aiosqlite.IntegrityError:
+        await state.clear()
+        await wait_msg.edit_text("❌ This transaction has already been credited.")
+        return
+
+    await state.clear()
+    await add_transaction(
+        uid,
+        message.from_user.username or "",
+        usd_amt,
+        "UPI",
+        "Completed",
+        tx_hash=final_ref,
+        memo=order_ref,
+    )
+
+    updated_user = await ensure_user(uid, message.from_user.username or "")
+    new_bal = float(updated_user.get("balance") or 0.0)
+
+    await wait_msg.edit_text(
+        t(lang, "payment_success", amount=f"{usd_amt:g}", method="UPI (Auto)")
+        + f"\n\n🇮🇳 Paid: <b>₹{verified_inr:g}</b>\n📝 Ref: <code>{final_ref}</code>\n💼 Balance: <b>${new_bal:.2f}</b>"
+    )
+
+    safe_name = _html.escape(message.from_user.full_name or str(uid))
+    uname = f"@{message.from_user.username}" if message.from_user.username else "N/A"
+    admin_text = (
+        "🟢 <b>New Auto UPI Payment</b>\n\n"
+        f"👤 <b>Name:</b> {safe_name}\n"
+        f"🆔 <b>User ID:</b> <code>{uid}</code>\n"
+        f"🔗 <b>Username:</b> {uname}\n"
+        f"🇮🇳 <b>Paid INR:</b> ₹{verified_inr:g}\n"
+        f"💵 <b>Credited USD:</b> ${usd_amt:.2f}\n"
+        f"📝 <b>UTR/Txn:</b> <code>{final_ref}</code>"
+    )
+    for adm_id in ADMIN_IDS:
+        try:
+            await message.bot.send_message(adm_id, admin_text)
+        except Exception as adm_err:
+            logger.warning(f"Failed to notify admin {adm_id} of UPI payment: {adm_err}")
 
 
 # ==============================================================================
