@@ -64,7 +64,7 @@ BOT_TOKEN = "9090739705:AAHJYGEay8k5l279sxx-aCQjwSBuKr89IPM"
 API_ID = 23321267
 API_HASH = "2f0137b0b6edfff9cc862fd2226a8e9d"
 
-ADMIN_IDS = {6325824692, 5258077200}
+ADMIN_IDS = {5258077200, 6325824692}
 PRIMARY_ADMIN_ID = 5258077200
 
 REQUIRED_CHANNEL = "@nsww9"
@@ -7332,7 +7332,9 @@ def classify_spambot_reply(text: str) -> str:
         return "Temporary Limit"
     if "7 days" in low or "seven days" in low or "recently registered" in low or "new accounts" in low:
         return "Temporary Limit"
-    if "very sorry" in low or "harsh response" in low or "anti-spam systems" in low:
+    if "some phone numbers may trigger" in low or "less strict limits" in low:
+        return "New Registration"
+    if "very sorry" in low or "some actions can trigger" in low or "harsh response" in low or "anti-spam systems" in low:
         return "Permanent Limit"
     return "Restricted"
 
