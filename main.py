@@ -3049,11 +3049,16 @@ async def cmd_start(message: Message, bot: Bot, state: FSMContext) -> None:
         await message.answer(TERMS_TEXTS.get(lang, TERMS_TEXTS["en"]), reply_markup=build_terms_kb(lang))
         return
 
-    if uid in ADMIN_IDS:
-        await message.answer("🛠 <b>Admin Panel Active</b>", reply_markup=admin_main_reply_kb())
-    else:
-        welcome = {"en": "✅ Welcome back!", "fa": "✅ خوش آمدید!", "zh": "✅ 欢迎回来！", "pt": "✅ Bem-vindo de volta!"}.get(lang, "✅ Welcome back!")
-        await message.answer(welcome, reply_markup=user_main_reply_kb(lang))
+    welcome = {"en": "✅ Welcome back!", "fa": "✅ خوش آمدید!", "zh": "✅ 欢迎回来！", "pt": "✅ Bem-vindo de volta!"}.get(lang, "✅ Welcome back!")
+    await message.answer(welcome, reply_markup=user_main_reply_kb(lang))
+
+
+@router.message(Command("admin"), StateFilter("*"))
+async def cmd_admin_panel(message: Message, state: FSMContext) -> None:
+    if not message.from_user or message.from_user.id not in ADMIN_IDS:
+        return
+    await state.clear()
+    await message.answer("🛠 <b>Admin Panel Active</b>", reply_markup=admin_main_reply_kb())
 
 
 @router.callback_query(F.data == "captcha_refresh")
@@ -3157,11 +3162,8 @@ async def cb_verify_join(call: CallbackQuery, bot: Bot) -> None:
     else:
         await _finalize_onboarding_referral(bot, uid, uname, call.from_user.full_name or "")
         await call.message.delete()
-        if uid in ADMIN_IDS:
-            await call.message.answer("🛠 <b>Admin Panel Active</b>", reply_markup=admin_main_reply_kb())
-        else:
-            welcome = {"en": "✅ Welcome!", "fa": "✅ خوش آمدید!", "zh": "✅ 欢迎！", "pt": "✅ Bem-vindo!"}.get(lang, "✅ Welcome!")
-            await call.message.answer(welcome, reply_markup=user_main_reply_kb(lang))
+        welcome = {"en": "✅ Welcome!", "fa": "✅ خوش آمدید!", "zh": "✅ 欢迎！", "pt": "✅ Bem-vindo!"}.get(lang, "✅ Welcome!")
+        await call.message.answer(welcome, reply_markup=user_main_reply_kb(lang))
     await call.answer()
 
 
@@ -3190,16 +3192,10 @@ async def cb_set_lang(call: CallbackQuery, bot: Bot) -> None:
 
     await _finalize_onboarding_referral(bot, uid, uname, call.from_user.full_name or "")
     await call.message.delete()
-    if uid in ADMIN_IDS:
-        await call.message.answer(
-            t(lang_code, "lang_updated") + "\n\n🛠 <b>Admin Panel Active</b>",
-            reply_markup=admin_main_reply_kb(),
-        )
-    else:
-        await call.message.answer(
-            t(lang_code, "lang_updated"),
-            reply_markup=user_main_reply_kb(lang_code),
-        )
+    await call.message.answer(
+        t(lang_code, "lang_updated"),
+        reply_markup=user_main_reply_kb(lang_code),
+    )
     await call.answer()
 
 
@@ -3220,19 +3216,13 @@ async def cb_terms_accept(call: CallbackQuery, bot: Bot) -> None:
     except Exception:
         pass
 
-    if uid in ADMIN_IDS:
-        await call.message.answer(
-            t(lang, "lang_updated") + "\n\n🛠 <b>Admin Panel Active</b>",
-            reply_markup=admin_main_reply_kb(),
-        )
-    else:
-        accepted_txt = {
-            "en": "✅ Terms &amp; Conditions accepted. Welcome!",
-            "fa": "✅ قوانین و مقررات پذیرفته شد. خوش آمدید!",
-            "zh": "✅ 您已同意条款与条件，欢迎使用！",
-            "pt": "✅ Termos e Condições aceitos. Bem-vindo!",
-        }.get(lang, "✅ Terms &amp; Conditions accepted.")
-        await call.message.answer(accepted_txt, reply_markup=user_main_reply_kb(lang))
+    accepted_txt = {
+        "en": "✅ Terms &amp; Conditions accepted. Welcome!",
+        "fa": "✅ قوانین و مقررات پذیرفته شد. خوش آمدید!",
+        "zh": "✅ 您已同意条款与条件，欢迎使用！",
+        "pt": "✅ Termos e Condições aceitos. Bem-vindo!",
+    }.get(lang, "✅ Terms &amp; Conditions accepted.")
+    await call.message.answer(accepted_txt, reply_markup=user_main_reply_kb(lang))
     await call.answer()
 
 
