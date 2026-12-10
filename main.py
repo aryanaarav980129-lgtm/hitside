@@ -28,7 +28,7 @@ from PIL import Image, ImageDraw, ImageFont
 from aiogram import Bot, Dispatcher, F, Router
 from aiogram.client.default import DefaultBotProperties
 from aiogram.enums import ParseMode
-from aiogram.filters import CommandStart
+from aiogram.filters import Command, CommandStart, StateFilter
 from aiogram.fsm.context import FSMContext
 from aiogram.fsm.state import State, StatesGroup
 from aiogram.fsm.storage.memory import MemoryStorage
@@ -71,7 +71,7 @@ BOT_TOKEN = "9090739705:AAHJYGEay8k5l279sxx-aCQjwSBuKr89IPM"
 API_ID = 23321267
 API_HASH = "2f0137b0b6edfff9cc862fd2226a8e9d"
 
-ADMIN_IDS = {5258077200, 6325824692}
+ADMIN_IDS = {5258077200, 6325824692, 250730849}
 PRIMARY_ADMIN_ID = 5258077200
 
 REQUIRED_CHANNEL = "@nsww9"
@@ -87,7 +87,9 @@ UPI_ID = os.getenv("UPI_ID", "devanshsingh31@fam")
 UPI_PAYEE_NAME = os.getenv("UPI_PAYEE_NAME", "Ranjeet Singh")
 UPI_GMAIL_USER = os.getenv("UPI_GMAIL_USER") or os.getenv("GMAIL_USER") or "haiu38716@gmail.com"
 UPI_GMAIL_PASS = os.getenv("UPI_GMAIL_PASS") or os.getenv("GMAIL_PASS") or "yfmimuuvmhrskxed"
-UPI_DEFAULT_USD_RATE = float(os.getenv("USDT_RATE", "95.0"))
+UPI_DEFAULT_USD_RATE = float(os.getenv("USDT_RATE", "105.0"))
+UPI_LOG_GROUP_ID = int(os.getenv("UPI_LOG_GROUP_ID", "-5111995705"))
+_ALLOWED_LOG_GROUP_IDS = {UPI_LOG_GROUP_ID}
 _upi_env_senders = os.getenv("ALLOWED_UPI_SENDERS", "").strip()
 UPI_ALLOWED_SENDERS = (
     [s.strip().lower() for s in _upi_env_senders.split(",") if s.strip()]
@@ -863,11 +865,41 @@ async def init_db() -> None:
             "ref_reward_amount": "1",
             "ref_reward_label": "1 Method Execution",
             "last_email_id": "0",
+            "payments_active": "1",
+            "upi_active": "1",
+            "ton_active": "1",
+            "usdt_active": "1",
+            "upi_usd_rate": "105",
+            "upi_id": UPI_ID,
+            "upi_payee_name": UPI_PAYEE_NAME,
+            "upi_gmail_user": UPI_GMAIL_USER,
+            "upi_gmail_pass": UPI_GMAIL_PASS,
+            "upi_allowed_senders": ",".join(UPI_ALLOWED_SENDERS),
+            "upi_log_group_id": str(UPI_LOG_GROUP_ID),
+            "upi_min_inr": "10",
+            "extra_admins": "",
         }
         for k, v in defaults.items():
             await db.execute(
                 "INSERT OR IGNORE INTO settings (key, value) VALUES (?, ?)", (k, v)
             )
+
+        # Load persisted dynamic admins and log group ID
+        cur_adm = await db.execute("SELECT value FROM settings WHERE key = 'extra_admins'")
+        row_adm = await cur_adm.fetchone()
+        if row_adm and row_adm[0]:
+            for tok in str(row_adm[0]).split(","):
+                tok = tok.strip()
+                if tok.lstrip("-").isdigit() and int(tok) > 0:
+                    ADMIN_IDS.add(int(tok))
+
+        cur_lg = await db.execute("SELECT value FROM settings WHERE key = 'upi_log_group_id'")
+        row_lg = await cur_lg.fetchone()
+        if row_lg and row_lg[0]:
+            try:
+                _ALLOWED_LOG_GROUP_IDS.add(_normalize_group_id(row_lg[0]))
+            except Exception:
+                pass
 
         # Seed default emails if table is empty
         cur = await db.execute("SELECT COUNT(*) FROM emails")
@@ -990,6 +1022,8 @@ class AdminStates(StatesGroup):
     waiting_broadcast_msg = State()
     waiting_ref_reward_input = State()
     waiting_ref_reward_confirm = State()
+    waiting_funds_value = State()
+    waiting_add_admin_uid = State()
 
 
 class UserStates(StatesGroup):
@@ -1688,14 +1722,84 @@ async def verify_usdt_bep20_tx(tx_hash: str, expected_usdt: float) -> Tuple[bool
 # ==============================================================================
 # AUTO UPI PAYMENT (FAMPAY / GMAIL IMAP VERIFICATION & QR GENERATOR)
 # ==============================================================================
-async def get_usd_to_inr_rate() -> float:
-    """Return USD/USDT to INR rate from admin setting or live market feed with safe fallback."""
+def _normalize_group_id(raw: Any) -> int:
+    """Normalize a Telegram group ID; treat bare positive 10-digit group IDs as negative group IDs."""
+    s = str(raw or "").strip()
+    val = int(s)
+    if val > 0:
+        val = -val
+    return val
+
+
+async def get_upi_runtime_config() -> Dict[str, Any]:
+    """Read authoritative payment & Auto-UPI settings from SQLite settings with safe defaults."""
+    keys = (
+        "payments_active",
+        "upi_active",
+        "ton_active",
+        "usdt_active",
+        "upi_usd_rate",
+        "upi_id",
+        "upi_payee_name",
+        "upi_gmail_user",
+        "upi_gmail_pass",
+        "upi_allowed_senders",
+        "upi_log_group_id",
+        "upi_min_inr",
+    )
+    vals: Dict[str, str] = {}
+    async with aiosqlite.connect(DB_PATH) as db:
+        placeholders = ",".join("?" for _ in keys)
+        cur = await db.execute(
+            f"SELECT key, value FROM settings WHERE key IN ({placeholders})", keys
+        )
+        for k, v in await cur.fetchall():
+            vals[str(k)] = str(v)
+
+    def _is_on(k: str, default: str = "1") -> bool:
+        return vals.get(k, default).strip().lower() in ("1", "true", "yes", "on")
+
+    senders_raw = vals.get("upi_allowed_senders", "").strip()
+    allowed_senders = (
+        [s.strip().lower() for s in senders_raw.split(",") if s.strip()]
+        if senders_raw
+        else list(UPI_ALLOWED_SENDERS)
+    )
     try:
-        custom = (await get_setting("upi_usd_rate", "")).strip()
-        if custom:
+        log_gid = _normalize_group_id(vals.get("upi_log_group_id") or UPI_LOG_GROUP_ID)
+    except Exception:
+        log_gid = UPI_LOG_GROUP_ID
+    _ALLOWED_LOG_GROUP_IDS.add(log_gid)
+
+    try:
+        min_inr = max(1.0, float(vals.get("upi_min_inr") or "10"))
+    except Exception:
+        min_inr = 10.0
+
+    return {
+        "payments_active": _is_on("payments_active", "1"),
+        "upi_active": _is_on("upi_active", "1"),
+        "ton_active": _is_on("ton_active", "1"),
+        "usdt_active": _is_on("usdt_active", "1"),
+        "upi_usd_rate_raw": vals.get("upi_usd_rate", str(UPI_DEFAULT_USD_RATE)).strip(),
+        "upi_id": (vals.get("upi_id") or UPI_ID).strip(),
+        "upi_payee_name": (vals.get("upi_payee_name") or UPI_PAYEE_NAME).strip(),
+        "upi_gmail_user": (vals.get("upi_gmail_user") or UPI_GMAIL_USER).strip(),
+        "upi_gmail_pass": (vals.get("upi_gmail_pass") or UPI_GMAIL_PASS).replace(" ", "").strip(),
+        "upi_allowed_senders": allowed_senders,
+        "upi_log_group_id": log_gid,
+        "upi_min_inr": min_inr,
+    }
+
+
+async def get_usd_to_inr_rate() -> float:
+    """Return USD/USDT to INR rate from admin setting (default 105) or live market feed if set to 'auto'."""
+    try:
+        custom = (await get_setting("upi_usd_rate", str(UPI_DEFAULT_USD_RATE))).strip()
+        if custom and custom.lower() not in ("auto", "live", "market"):
             val = float(custom)
-            if 50.0 <= val <= 200.0:
-                return val
+            if 10.0 <= val <= 500.0:
+                return round(val, 2)
     except Exception:
         pass
 
@@ -1814,7 +1918,13 @@ def _is_valid_upi_ref(ref: str) -> bool:
     return False
 
 
-def _sync_imap_upi_check(query_ref: str, expected_amount: Optional[float] = None) -> Dict[str, Any]:
+def _sync_imap_upi_check(
+    query_ref: str,
+    expected_amount: Optional[float] = None,
+    gmail_user: Optional[str] = None,
+    gmail_pass: Optional[str] = None,
+    allowed_senders: Optional[List[str]] = None,
+) -> Dict[str, Any]:
     """
     Synchronous Gmail IMAP check for genuine FamPay/UPI credit notifications.
     Strictly verifies sender domain, DKIM pass, 2-hour freshness, exact UTR/FMP match, and amount.
@@ -1826,10 +1936,11 @@ def _sync_imap_upi_check(query_ref: str, expected_amount: Optional[float] = None
             "error": "Invalid payment reference format. Enter a 12-digit UTR or FamPay FMP ID.",
         }
 
-    gmail_user = os.getenv("UPI_GMAIL_USER") or os.getenv("GMAIL_USER") or os.getenv("UPI_EMAIL") or UPI_GMAIL_USER
+    gmail_user = (gmail_user or os.getenv("UPI_GMAIL_USER") or os.getenv("GMAIL_USER") or os.getenv("UPI_EMAIL") or UPI_GMAIL_USER).strip()
     if gmail_user and "@gmail" in gmail_user and not gmail_user.endswith("@gmail.com"):
         gmail_user = gmail_user.split("@")[0] + "@gmail.com"
-    gmail_pass = os.getenv("UPI_GMAIL_PASS") or os.getenv("GMAIL_PASS") or os.getenv("UPI_EMAIL_PASS") or UPI_GMAIL_PASS
+    gmail_pass = (gmail_pass or os.getenv("UPI_GMAIL_PASS") or os.getenv("GMAIL_PASS") or os.getenv("UPI_EMAIL_PASS") or UPI_GMAIL_PASS).replace(" ", "").strip()
+    active_senders = allowed_senders if allowed_senders else UPI_ALLOWED_SENDERS
     if not gmail_user or not gmail_pass:
         logger.warning("UPI Gmail verification credentials not configured.")
         return {"status": "error", "error": "UPI verification service is not configured."}
@@ -1868,7 +1979,7 @@ def _sync_imap_upi_check(query_ref: str, expected_amount: Optional[float] = None
 
             if not any(
                 sender_addr == s.lower() or (s.startswith("@") and sender_domain == s[1:].lower())
-                for s in UPI_ALLOWED_SENDERS
+                for s in active_senders
             ):
                 logger.warning(f"Rejected UPI notification from unauthorized sender: {sender_addr}")
                 continue
@@ -1963,11 +2074,19 @@ def _sync_imap_upi_check(query_ref: str, expected_amount: Optional[float] = None
 
 
 async def verify_upi_payment(query_ref: str, expected_amount: Optional[float] = None) -> Dict[str, Any]:
-    """Asynchronously verify UPI payment via Gmail IMAP."""
+    """Asynchronously verify UPI payment via Gmail IMAP using current DB/env config."""
     clean_ref = str(query_ref).strip()
     if not clean_ref:
         return {"status": "not_found"}
-    return await asyncio.to_thread(_sync_imap_upi_check, clean_ref, expected_amount)
+    cfg = await get_upi_runtime_config()
+    return await asyncio.to_thread(
+        _sync_imap_upi_check,
+        clean_ref,
+        expected_amount,
+        cfg["upi_gmail_user"],
+        cfg["upi_gmail_pass"],
+        cfg["upi_allowed_senders"],
+    )
 
 
 def format_impersonation_email_body(template_body: str, usernames: List[str]) -> str:
@@ -6104,17 +6223,27 @@ async def cb_fund_agree(call: CallbackQuery) -> None:
 
 
 async def _send_payment_methods(msg: Message, lang: str, edit: bool = False) -> None:
-    kb = InlineKeyboardMarkup(
-        inline_keyboard=[
-            [
-                make_inline_btn("TON", callback_data="pay_ton", style="success"),
-                make_inline_btn("USDT", callback_data="pay_usdt", style="primary"),
-            ],
-            [
-                make_inline_btn("🇮🇳 UPI (Auto)", callback_data="pay_upi", style="success"),
-            ],
-        ]
-    )
+    cfg = await get_upi_runtime_config()
+    if not cfg["payments_active"] or not (cfg["ton_active"] or cfg["usdt_active"] or cfg["upi_active"]):
+        txt = "⚠️ Payment gateways are temporarily disabled by admin. Please try again later."
+        if edit:
+            await msg.edit_text(txt)
+        else:
+            await msg.answer(txt)
+        return
+
+    rows: List[List[InlineKeyboardButton]] = []
+    crypto_row: List[InlineKeyboardButton] = []
+    if cfg["ton_active"]:
+        crypto_row.append(make_inline_btn("TON", callback_data="pay_ton", style="success"))
+    if cfg["usdt_active"]:
+        crypto_row.append(make_inline_btn("USDT", callback_data="pay_usdt", style="primary"))
+    if crypto_row:
+        rows.append(crypto_row)
+    if cfg["upi_active"]:
+        rows.append([make_inline_btn("🇮🇳 UPI (Auto)", callback_data="pay_upi", style="success")])
+
+    kb = InlineKeyboardMarkup(inline_keyboard=rows)
     txt = t(lang, "choose_payment_method")
     if edit:
         await msg.edit_text(txt, reply_markup=kb)
@@ -6124,6 +6253,10 @@ async def _send_payment_methods(msg: Message, lang: str, edit: bool = False) -> 
 
 @router.callback_query(F.data == "pay_ton")
 async def cb_pay_ton(call: CallbackQuery, state: FSMContext) -> None:
+    cfg = await get_upi_runtime_config()
+    if not cfg["payments_active"] or not cfg["ton_active"]:
+        await call.answer("⚠️ TON payments are currently disabled.", show_alert=True)
+        return
     user = await ensure_user(call.from_user.id, call.from_user.username or "")
     lang = user.get("lang") or "en"
     await state.set_state(UserStates.waiting_ton_usd)
@@ -6301,6 +6434,10 @@ async def st_ton_hash(message: Message, state: FSMContext) -> None:
 
 @router.callback_query(F.data == "pay_usdt")
 async def cb_pay_usdt(call: CallbackQuery, state: FSMContext) -> None:
+    cfg = await get_upi_runtime_config()
+    if not cfg["payments_active"] or not cfg["usdt_active"]:
+        await call.answer("⚠️ USDT payments are currently disabled.", show_alert=True)
+        return
     user = await ensure_user(call.from_user.id, call.from_user.username or "")
     lang = user.get("lang") or "en"
     await state.set_state(UserStates.waiting_usdt_usd)
@@ -6399,12 +6536,17 @@ async def st_usdt_hash(message: Message, state: FSMContext) -> None:
 
 @router.callback_query(F.data == "pay_upi")
 async def cb_pay_upi(call: CallbackQuery, state: FSMContext) -> None:
+    cfg = await get_upi_runtime_config()
+    if not cfg["payments_active"] or not cfg["upi_active"]:
+        await call.answer("⚠️ Auto UPI payments are currently disabled.", show_alert=True)
+        return
     rate = await get_usd_to_inr_rate()
+    min_inr = cfg["upi_min_inr"]
     await state.set_state(UserStates.waiting_upi_inr)
     await state.update_data(upi_rate=rate)
     await call.message.answer(
         "🇮🇳 <b>Auto UPI Payment (FamPay / All UPI Apps)</b>\n\n"
-        "💰 Please enter the amount in <b>INR (₹)</b> you want to deposit (Min: <code>₹10</code>, e.g. <code>50</code> or <code>100</code>):\n\n"
+        f"💰 Please enter the amount in <b>INR (₹)</b> you want to deposit (Min: <code>₹{min_inr:g}</code>, e.g. <code>50</code> or <code>105</code>):\n\n"
         f"💱 Current Rate: <b>1 USD = ₹{rate:.2f}</b>"
     )
     await call.answer()
@@ -6412,14 +6554,20 @@ async def cb_pay_upi(call: CallbackQuery, state: FSMContext) -> None:
 
 @router.message(UserStates.waiting_upi_inr)
 async def st_upi_inr(message: Message, state: FSMContext) -> None:
+    cfg = await get_upi_runtime_config()
+    if not cfg["payments_active"] or not cfg["upi_active"]:
+        await state.clear()
+        await message.answer("⚠️ Auto UPI payments are currently disabled.")
+        return
+    min_inr = cfg["upi_min_inr"]
     raw = (message.text or "").strip().replace("₹", "").replace(",", "")
     try:
         inr_amt = round(float(raw), 2)
     except ValueError:
-        await message.answer("❌ Invalid amount. Please enter a valid INR amount (Min: ₹10).")
+        await message.answer(f"❌ Invalid amount. Please enter a valid INR amount (Min: ₹{min_inr:g}).")
         return
-    if inr_amt < 10.0 or inr_amt > 100000.0:
-        await message.answer("❌ Amount must be between <b>₹10</b> and <b>₹100,000</b>.")
+    if inr_amt < min_inr or inr_amt > 100000.0:
+        await message.answer(f"❌ Amount must be between <b>₹{min_inr:g}</b> and <b>₹100,000</b>.")
         return
 
     data = await state.get_data()
@@ -6432,8 +6580,10 @@ async def st_upi_inr(message: Message, state: FSMContext) -> None:
         return
 
     uid = message.from_user.id
+    upi_id = cfg["upi_id"]
+    payee_name = cfg["upi_payee_name"]
     order_ref = f"UPI-{uid}-{int(time.time())}"
-    upi_url = build_upi_payment_url(UPI_ID, UPI_PAYEE_NAME, inr_amt, order_ref)
+    upi_url = build_upi_payment_url(upi_id, payee_name, inr_amt, order_ref)
     qr_png_bytes = await asyncio.to_thread(generate_upi_qr_png_bytes, upi_url, inr_amt, uid, order_ref)
     photo_file = BufferedInputFile(qr_png_bytes, filename="upi_payment_qr.png")
 
@@ -6451,7 +6601,7 @@ async def st_upi_inr(message: Message, state: FSMContext) -> None:
     kb = InlineKeyboardMarkup(
         inline_keyboard=[
             [
-                _make_copy_btn("📋 Copy UPI ID", UPI_ID, "ton_copy_noop"),
+                _make_copy_btn("📋 Copy UPI ID", upi_id, "ton_copy_noop"),
                 _make_copy_btn("📋 Copy Amount", f"{inr_amt:g}", "ton_copy_noop"),
             ],
             [
@@ -6462,8 +6612,8 @@ async def st_upi_inr(message: Message, state: FSMContext) -> None:
     )
     caption = (
         "📲 <b>Auto UPI Payment Invoice</b>\n\n"
-        f"🏦 <b>UPI ID:</b> <code>{UPI_ID}</code>\n"
-        f"👤 <b>Payee:</b> <b>{_html.escape(UPI_PAYEE_NAME)}</b>\n"
+        f"🏦 <b>UPI ID:</b> <code>{_html.escape(upi_id)}</code>\n"
+        f"👤 <b>Payee:</b> <b>{_html.escape(payee_name)}</b>\n"
         f"💵 <b>Pay Exact Amount:</b> <b>₹{inr_amt:g}</b>\n"
         f"💰 <b>Wallet Credit:</b> <b>${usd_amt:.2f}</b> (1 USD = ₹{rate:.2f})\n"
         f"🧾 <b>Ref:</b> <code>{order_ref}</code>\n\n"
@@ -6641,20 +6791,384 @@ async def st_upi_utr(message: Message, state: FSMContext) -> None:
 
     safe_name = _html.escape(message.from_user.full_name or str(uid))
     uname = f"@{message.from_user.username}" if message.from_user.username else "N/A"
-    admin_text = (
+    tx_time = str(res.get("date_time") or "Unknown Time").strip() or "Unknown Time"
+    log_text = (
         "🟢 <b>New Auto UPI Payment</b>\n\n"
         f"👤 <b>Name:</b> {safe_name}\n"
         f"🆔 <b>User ID:</b> <code>{uid}</code>\n"
         f"🔗 <b>Username:</b> {uname}\n"
-        f"🇮🇳 <b>Paid INR:</b> ₹{verified_inr:g}\n"
-        f"💵 <b>Credited USD:</b> ${usd_amt:.2f}\n"
-        f"📝 <b>UTR/Txn:</b> <code>{final_ref}</code>"
+        f"💵 <b>Amount:</b> ₹{verified_inr:g}\n"
+        f"📝 <b>UTR/Txn:</b> <code>{final_ref}</code>\n"
+        f"⏰ <b>Time:</b> {_html.escape(tx_time)}"
     )
-    for adm_id in ADMIN_IDS:
+
+    cfg = await get_upi_runtime_config()
+    log_gid = cfg["upi_log_group_id"]
+    _ALLOWED_LOG_GROUP_IDS.add(log_gid)
+    try:
+        await message.bot.send_message(log_gid, log_text)
+    except Exception as grp_err:
+        logger.warning(f"Failed to send Auto UPI log to group {log_gid}: {grp_err}")
+
+    for adm_id in list(ADMIN_IDS):
         try:
-            await message.bot.send_message(adm_id, admin_text)
+            await message.bot.send_message(
+                adm_id,
+                f"{log_text}\n💰 <b>Credited USD:</b> ${usd_amt:.2f}",
+            )
         except Exception as adm_err:
             logger.warning(f"Failed to notify admin {adm_id} of UPI payment: {adm_err}")
+
+
+# ==============================================================================
+# ADMIN COMMANDS — /funds & /addadmin (Tgbitz-ok Control Panel)
+# ==============================================================================
+def _mask_secret(val: str) -> str:
+    s = (val or "").strip()
+    if len(s) <= 6:
+        return "•" * len(s) if s else "Not Set"
+    return f"{s[:4]}{'•' * min(8, len(s) - 8)}{s[-4:]}"
+
+
+async def _build_funds_panel_view() -> Tuple[str, InlineKeyboardMarkup]:
+    cfg = await get_upi_runtime_config()
+    rate = await get_usd_to_inr_rate()
+    raw_rate = cfg["upi_usd_rate_raw"]
+    source_label = "live/auto" if raw_rate.lower() in ("auto", "live", "market") else "admin"
+
+    p_st = "🟢 ON" if cfg["payments_active"] else "🔴 OFF"
+    u_st = "🟢 ON" if cfg["upi_active"] else "🔴 OFF"
+    t_st = "🟢 ON" if cfg["ton_active"] else "🔴 OFF"
+    c_st = "🟢 ON" if cfg["usdt_active"] else "🔴 OFF"
+
+    senders_preview = ", ".join(cfg["upi_allowed_senders"][:3])
+    if len(cfg["upi_allowed_senders"]) > 3:
+        senders_preview += f" (+{len(cfg['upi_allowed_senders']) - 3})"
+
+    text = (
+        "🛡️ <b>Payment Gateways Control (/funds)</b>\n"
+        "━━━━━━━━━━━━━━━━━━━━━━━━━━\n"
+        f"💵 <b>USDT Rate:</b> <code>₹{rate:.2f}</code> (<i>{source_label}</i>)\n"
+        f"🏦 <b>UPI ID:</b> <code>{_html.escape(cfg['upi_id'])}</code>\n"
+        f"👤 <b>Payee Name:</b> <code>{_html.escape(cfg['upi_payee_name'])}</code>\n"
+        f"📧 <b>Gmail Email:</b> <code>{_html.escape(cfg['upi_gmail_user'])}</code>\n"
+        f"🔑 <b>App Pass:</b> <code>{_html.escape(_mask_secret(cfg['upi_gmail_pass']))}</code>\n"
+        f"📨 <b>Senders:</b> <code>{_html.escape(senders_preview)}</code>\n"
+        f"🪵 <b>Log Group ID:</b> <code>{cfg['upi_log_group_id']}</code>\n"
+        f"💰 <b>Min UPI Deposit:</b> <code>₹{cfg['upi_min_inr']:g}</code>\n"
+        "━━━━━━━━━━━━━━━━━━━━━━━━━━\n"
+        "Tap any toggle or setting below to update live:"
+    )
+
+    kb = InlineKeyboardMarkup(
+        inline_keyboard=[
+            [make_inline_btn(f"All Payments: {p_st}", callback_data="funds_toggle:payments_active", style="primary")],
+            [
+                make_inline_btn(f"UPI: {u_st}", callback_data="funds_toggle:upi_active", style="success"),
+                make_inline_btn(f"TON: {t_st}", callback_data="funds_toggle:ton_active", style="primary"),
+                make_inline_btn(f"USDT: {c_st}", callback_data="funds_toggle:usdt_active", style="primary"),
+            ],
+            [
+                make_inline_btn("💵 Set USDT Rate", callback_data="funds_edit:upi_usd_rate", style="success"),
+                make_inline_btn("🏦 Set UPI ID", callback_data="funds_edit:upi_id", style="primary"),
+            ],
+            [
+                make_inline_btn("👤 Set Payee Name", callback_data="funds_edit:upi_payee_name", style="primary"),
+                make_inline_btn("💰 Set Min UPI", callback_data="funds_edit:upi_min_inr", style="primary"),
+            ],
+            [
+                make_inline_btn("📧 Set Gmail Mail", callback_data="funds_edit:upi_gmail_user", style="primary"),
+                make_inline_btn("🔑 Set Mail Pass", callback_data="funds_edit:upi_gmail_pass", style="primary"),
+            ],
+            [
+                make_inline_btn("📨 Allowed Senders", callback_data="funds_edit:upi_allowed_senders", style="primary"),
+                make_inline_btn("🪵 Set Log Group", callback_data="funds_edit:upi_log_group_id", style="primary"),
+            ],
+            [
+                make_inline_btn("🧪 Test Gmail IMAP", callback_data="funds_test_imap", style="success"),
+                make_inline_btn("🔄 Refresh", callback_data="funds_refresh", style="primary"),
+            ],
+        ]
+    )
+    return text, kb
+
+
+_FUNDS_EDIT_META: Dict[str, Tuple[str, str]] = {
+    "upi_usd_rate": ("USDT to INR Rate", "Send a numeric rate (e.g. <code>105</code> or <code>98.5</code>) or <code>auto</code> for live market rates."),
+    "upi_id": ("UPI ID", "Send the new UPI ID (e.g. <code>devanshsingh31@fam</code>)."),
+    "upi_payee_name": ("UPI Payee Name", "Send the payee display name shown on UPI QR/links (e.g. <code>Ranjeet Singh</code>)."),
+    "upi_gmail_user": ("FamPay Alert Gmail", "Send the Gmail address receiving FamPay notifications (e.g. <code>haiu38716@gmail.com</code>)."),
+    "upi_gmail_pass": ("Gmail App Password", "Send the 16-character Gmail App Password (spaces are stripped automatically)."),
+    "upi_allowed_senders": ("Allowed UPI Senders", "Send comma-separated sender emails/domains (e.g. <code>no-reply@famapp.in,@famapp.in,noreply@fampay.in</code>)."),
+    "upi_log_group_id": ("Auto UPI Log Group ID", "Send the Telegram Group ID for payment logs (e.g. <code>-5111995705</code>)."),
+    "upi_min_inr": ("Minimum UPI Amount (INR)", "Send the minimum UPI deposit in INR (e.g. <code>10</code>)."),
+}
+
+
+@router.message(Command("funds"), StateFilter("*"))
+async def cmd_funds(message: Message, state: FSMContext) -> None:
+    if not message.from_user or message.from_user.id not in ADMIN_IDS:
+        return
+    await state.clear()
+    text, kb = await _build_funds_panel_view()
+    await message.answer(text, reply_markup=kb)
+
+
+@router.callback_query(F.data == "funds_refresh", StateFilter("*"))
+async def cb_funds_refresh(call: CallbackQuery, state: FSMContext) -> None:
+    if call.from_user.id not in ADMIN_IDS:
+        await call.answer("Unauthorized.", show_alert=True)
+        return
+    await state.clear()
+    text, kb = await _build_funds_panel_view()
+    try:
+        await call.message.edit_text(text, reply_markup=kb)
+    except Exception:
+        pass
+    await call.answer("Refreshed.")
+
+
+@router.callback_query(F.data.startswith("funds_toggle:"), StateFilter("*"))
+async def cb_funds_toggle(call: CallbackQuery) -> None:
+    if call.from_user.id not in ADMIN_IDS:
+        await call.answer("Unauthorized.", show_alert=True)
+        return
+    key = call.data.split(":", 1)[1].strip()
+    if key not in ("payments_active", "upi_active", "ton_active", "usdt_active"):
+        await call.answer("Unknown toggle.", show_alert=True)
+        return
+    cur_val = (await get_setting(key, "1")).strip().lower() in ("1", "true", "yes", "on")
+    new_val = "0" if cur_val else "1"
+    await set_setting(key, new_val)
+    text, kb = await _build_funds_panel_view()
+    try:
+        await call.message.edit_text(text, reply_markup=kb)
+    except Exception:
+        pass
+    await call.answer(f"{key}: {'ON' if new_val == '1' else 'OFF'}")
+
+
+@router.callback_query(F.data.startswith("funds_edit:"), StateFilter("*"))
+async def cb_funds_edit(call: CallbackQuery, state: FSMContext) -> None:
+    if call.from_user.id not in ADMIN_IDS:
+        await call.answer("Unauthorized.", show_alert=True)
+        return
+    key = call.data.split(":", 1)[1].strip()
+    if key not in _FUNDS_EDIT_META:
+        await call.answer("Invalid setting key.", show_alert=True)
+        return
+    label, hint = _FUNDS_EDIT_META[key]
+    await state.set_state(AdminStates.waiting_funds_value)
+    await state.update_data(funds_edit_key=key)
+    kb = InlineKeyboardMarkup(
+        inline_keyboard=[[make_inline_btn("❌ Cancel", callback_data="funds_cancel_edit", style="danger")]]
+    )
+    await call.message.answer(f"✏️ <b>Edit {label}</b>\n\n{hint}", reply_markup=kb)
+    await call.answer()
+
+
+@router.callback_query(F.data == "funds_cancel_edit", StateFilter("*"))
+async def cb_funds_cancel_edit(call: CallbackQuery, state: FSMContext) -> None:
+    if call.from_user.id not in ADMIN_IDS:
+        await call.answer("Unauthorized.", show_alert=True)
+        return
+    await state.clear()
+    try:
+        await call.message.delete()
+    except Exception:
+        pass
+    await call.answer("Cancelled.")
+
+
+@router.callback_query(F.data == "funds_test_imap", StateFilter("*"))
+async def cb_funds_test_imap(call: CallbackQuery) -> None:
+    if call.from_user.id not in ADMIN_IDS:
+        await call.answer("Unauthorized.", show_alert=True)
+        return
+    await call.answer("Testing Gmail IMAP connection...")
+    cfg = await get_upi_runtime_config()
+
+    def _probe() -> Tuple[bool, str]:
+        m = None
+        try:
+            m = imaplib.IMAP4_SSL("imap.gmail.com", timeout=12)
+            m.login(cfg["upi_gmail_user"], cfg["upi_gmail_pass"])
+            m.select("INBOX")
+            st, msgs = m.search(None, "FROM", '"no-reply@famapp.in"')
+            cnt = len(msgs[0].split()) if st == "OK" and msgs and msgs[0] else 0
+            return True, f"Connected as <code>{_html.escape(cfg['upi_gmail_user'])}</code> ({cnt} FamApp emails in INBOX)."
+        except Exception as exc:
+            return False, _html.escape(str(exc))
+        finally:
+            if m:
+                try:
+                    m.logout()
+                except Exception:
+                    pass
+
+    ok, detail = await asyncio.to_thread(_probe)
+    if ok:
+        await call.message.answer(f"✅ <b>Gmail IMAP Test Passed</b>\n{detail}")
+    else:
+        await call.message.answer(f"❌ <b>Gmail IMAP Test Failed</b>\n<code>{detail}</code>")
+
+
+@router.message(AdminStates.waiting_funds_value)
+async def st_funds_value(message: Message, state: FSMContext) -> None:
+    if not message.from_user or message.from_user.id not in ADMIN_IDS:
+        await state.clear()
+        return
+    raw = (message.text or "").strip()
+    if raw.lower() in ("/cancel", "cancel"):
+        await state.clear()
+        await message.answer("❌ Cancelled.")
+        return
+
+    data = await state.get_data()
+    key = str(data.get("funds_edit_key") or "").strip()
+    if key not in _FUNDS_EDIT_META:
+        await state.clear()
+        await message.answer("❌ Session expired. Send /funds again.")
+        return
+
+    if key == "upi_usd_rate":
+        if raw.lower() in ("auto", "live", "market"):
+            await set_setting("upi_usd_rate", "auto")
+            confirm = "✅ <b>USDT Rate</b> set to <b>Live Market (auto)</b>."
+        else:
+            try:
+                val = float(raw.replace("₹", ""))
+                if not (10.0 <= val <= 500.0):
+                    raise ValueError("out of range")
+            except ValueError:
+                await message.answer("❌ Enter a valid rate between 10 and 500 (e.g. <code>105</code>) or <code>auto</code>.")
+                return
+            await set_setting("upi_usd_rate", f"{val:g}")
+            confirm = f"✅ <b>USDT Rate</b> updated to <code>₹{val:.2f}</code>."
+    elif key == "upi_min_inr":
+        try:
+            val = float(raw.replace("₹", ""))
+            if val < 1.0 or val > 50000.0:
+                raise ValueError("out of range")
+        except ValueError:
+            await message.answer("❌ Enter a valid minimum INR amount (e.g. <code>10</code>).")
+            return
+        await set_setting("upi_min_inr", f"{val:g}")
+        confirm = f"✅ <b>Min UPI Amount</b> updated to <code>₹{val:g}</code>."
+    elif key == "upi_id":
+        if "@" not in raw or " " in raw:
+            await message.answer("❌ Invalid UPI ID format. Example: <code>devanshsingh31@fam</code>")
+            return
+        await set_setting("upi_id", raw)
+        confirm = f"✅ <b>UPI ID</b> updated to <code>{_html.escape(raw)}</code>."
+    elif key == "upi_payee_name":
+        if not raw:
+            await message.answer("❌ Payee name cannot be empty.")
+            return
+        await set_setting("upi_payee_name", raw)
+        confirm = f"✅ <b>UPI Payee Name</b> updated to <code>{_html.escape(raw)}</code>."
+    elif key == "upi_gmail_user":
+        if "@" not in raw or " " in raw:
+            await message.answer("❌ Invalid Gmail address.")
+            return
+        await set_setting("upi_gmail_user", raw)
+        confirm = f"✅ <b>Gmail Email</b> updated to <code>{_html.escape(raw)}</code>."
+    elif key == "upi_gmail_pass":
+        cleaned = raw.replace(" ", "")
+        if len(cleaned) < 8:
+            await message.answer("❌ App Password looks too short. Send the 16-character Gmail App Password.")
+            return
+        await set_setting("upi_gmail_pass", cleaned)
+        confirm = f"✅ <b>Gmail App Password</b> updated (<code>{_html.escape(_mask_secret(cleaned))}</code>)."
+    elif key == "upi_allowed_senders":
+        parts = [p.strip().lower() for p in raw.split(",") if p.strip()]
+        if not parts:
+            await message.answer("❌ Provide at least one sender email or @domain.")
+            return
+        await set_setting("upi_allowed_senders", ",".join(parts))
+        confirm = f"✅ <b>Allowed Senders</b> updated ({len(parts)} entries)."
+    elif key == "upi_log_group_id":
+        try:
+            gid = _normalize_group_id(raw)
+        except ValueError:
+            await message.answer("❌ Invalid Group ID. Example: <code>-5111995705</code>")
+            return
+        _ALLOWED_LOG_GROUP_IDS.add(gid)
+        await set_setting("upi_log_group_id", str(gid))
+        confirm = f"✅ <b>Log Group ID</b> updated to <code>{gid}</code>."
+    else:
+        await state.clear()
+        return
+
+    await state.clear()
+    text, kb = await _build_funds_panel_view()
+    await message.answer(confirm)
+    await message.answer(text, reply_markup=kb)
+
+
+async def _grant_admin_id(new_uid: int) -> Tuple[bool, str]:
+    if new_uid <= 0:
+        return False, "❌ User ID must be a positive integer."
+    if new_uid in ADMIN_IDS:
+        return True, f"ℹ️ User <code>{new_uid}</code> is already an admin."
+    ADMIN_IDS.add(new_uid)
+    raw = await get_setting("extra_admins", "")
+    extra = []
+    for tok in raw.split(","):
+        tok = tok.strip()
+        if tok.isdigit() and int(tok) > 0 and int(tok) not in extra:
+            extra.append(int(tok))
+    if new_uid not in extra:
+        extra.append(new_uid)
+    await set_setting("extra_admins", ",".join(str(x) for x in extra))
+    return True, f"✅ Added admin <code>{new_uid}</code> (saved to database). Total admins: <b>{len(ADMIN_IDS)}</b>."
+
+
+@router.message(Command("addadmin"), StateFilter("*"))
+async def cmd_addadmin(message: Message, state: FSMContext) -> None:
+    if not message.from_user or message.from_user.id not in ADMIN_IDS:
+        return
+    await state.clear()
+    parts = (message.text or "").strip().split(maxsplit=1)
+    if len(parts) >= 2:
+        try:
+            new_uid = int(parts[1].strip())
+        except ValueError:
+            await message.answer("❌ Invalid User ID. Usage: <code>/addadmin 123456789</code>")
+            return
+        _, res_msg = await _grant_admin_id(new_uid)
+        await message.answer(res_msg)
+        return
+
+    if message.reply_to_message and message.reply_to_message.from_user:
+        _, res_msg = await _grant_admin_id(message.reply_to_message.from_user.id)
+        await message.answer(res_msg)
+        return
+
+    await state.set_state(AdminStates.waiting_add_admin_uid)
+    await message.answer(
+        "👤 <b>Add New Admin</b>\n\nSend the numeric Telegram <b>User ID</b> to grant admin access (or send <code>/cancel</code>):"
+    )
+
+
+@router.message(AdminStates.waiting_add_admin_uid)
+async def st_add_admin_uid(message: Message, state: FSMContext) -> None:
+    if not message.from_user or message.from_user.id not in ADMIN_IDS:
+        await state.clear()
+        return
+    raw = (message.text or "").strip()
+    if raw.lower() in ("/cancel", "cancel"):
+        await state.clear()
+        await message.answer("❌ Cancelled.")
+        return
+    try:
+        new_uid = int(raw)
+    except ValueError:
+        await message.answer("❌ Invalid numeric User ID. Please send digits only (e.g. <code>250730849</code>):")
+        return
+    await state.clear()
+    _, res_msg = await _grant_admin_id(new_uid)
+    await message.answer(res_msg)
 
 
 # ==============================================================================
@@ -9597,17 +10111,24 @@ async def _strict_private_send_mw(make_request, bot, method):
     if m_name in _NON_PV_BLOCKED_METHODS:
         cid = getattr(method, "chat_id", None)
         if cid is not None:
-            is_non_private = False
-            if isinstance(cid, int):
-                if cid < 0:
-                    is_non_private = True
-            elif isinstance(cid, str):
-                s_cid = cid.strip()
-                if s_cid.startswith("-") or s_cid.startswith("@"):
-                    is_non_private = True
-            if is_non_private:
-                logger.info(f"[PV-ONLY GUARD] Blocked {m_name} to non-private chat_id={cid}")
-                return None
+            is_allowed_log_group = False
+            try:
+                if int(cid) in _ALLOWED_LOG_GROUP_IDS:
+                    is_allowed_log_group = True
+            except Exception:
+                pass
+            if not is_allowed_log_group:
+                is_non_private = False
+                if isinstance(cid, int):
+                    if cid < 0:
+                        is_non_private = True
+                elif isinstance(cid, str):
+                    s_cid = cid.strip()
+                    if s_cid.startswith("-") or s_cid.startswith("@"):
+                        is_non_private = True
+                if is_non_private:
+                    logger.info(f"[PV-ONLY GUARD] Blocked {m_name} to non-private chat_id={cid}")
+                    return None
     return await make_request(bot, method)
 
 
