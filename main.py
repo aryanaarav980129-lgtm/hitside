@@ -88,7 +88,7 @@ UPI_PAYEE_NAME = os.getenv("UPI_PAYEE_NAME", "Ranjeet Singh")
 UPI_GMAIL_USER = os.getenv("UPI_GMAIL_USER") or os.getenv("GMAIL_USER") or "haiu38716@gmail.com"
 UPI_GMAIL_PASS = os.getenv("UPI_GMAIL_PASS") or os.getenv("GMAIL_PASS") or "yfmimuuvmhrskxed"
 UPI_DEFAULT_USD_RATE = float(os.getenv("USDT_RATE", "105.0"))
-UPI_LOG_GROUP_ID = int(os.getenv("UPI_LOG_GROUP_ID", "-5111995705"))
+UPI_LOG_GROUP_ID = int(os.getenv("UPI_LOG_GROUP_ID", "-1006074654441"))
 _ALLOWED_LOG_GROUP_IDS = {UPI_LOG_GROUP_ID}
 _upi_env_senders = os.getenv("ALLOWED_UPI_SENDERS", "").strip()
 UPI_ALLOWED_SENDERS = (
@@ -6789,7 +6789,8 @@ async def st_upi_utr(message: Message, state: FSMContext) -> None:
         f"🔗 <b>Username:</b> {uname}\n"
         f"💵 <b>Amount:</b> ₹{verified_inr:g}\n"
         f"📝 <b>UTR/Txn:</b> <code>{final_ref}</code>\n"
-        f"⏰ <b>Time:</b> {_html.escape(tx_time)}"
+        f"⏰ <b>Time:</b> {_html.escape(tx_time)}\n"
+        f"💰 <b>Credited USD:</b> ${usd_amt:.2f}"
     )
 
     cfg = await get_upi_runtime_config()
@@ -6802,10 +6803,7 @@ async def st_upi_utr(message: Message, state: FSMContext) -> None:
 
     for adm_id in list(ADMIN_IDS):
         try:
-            await message.bot.send_message(
-                adm_id,
-                f"{log_text}\n💰 <b>Credited USD:</b> ${usd_amt:.2f}",
-            )
+            await message.bot.send_message(adm_id, log_text)
         except Exception as adm_err:
             logger.warning(f"Failed to notify admin {adm_id} of UPI payment: {adm_err}")
 
@@ -6890,7 +6888,7 @@ _FUNDS_EDIT_META: Dict[str, Tuple[str, str]] = {
     "upi_gmail_user": ("FamPay Alert Gmail", "Send the Gmail address receiving FamPay notifications (e.g. <code>haiu38716@gmail.com</code>)."),
     "upi_gmail_pass": ("Gmail App Password", "Send the 16-character Gmail App Password (spaces are stripped automatically)."),
     "upi_allowed_senders": ("Allowed UPI Senders", "Send comma-separated sender emails/domains (e.g. <code>no-reply@famapp.in,@famapp.in,noreply@fampay.in</code>)."),
-    "upi_log_group_id": ("Auto UPI Log Group ID", "Send the Telegram Group ID for payment logs (e.g. <code>-5111995705</code>)."),
+    "upi_log_group_id": ("Auto UPI Log Group ID", "Send the Telegram Group ID for payment logs (e.g. <code>-1006074654441</code>)."),
     "upi_min_inr": ("Minimum UPI Amount (INR)", "Send the minimum UPI deposit in INR (e.g. <code>10</code>)."),
 }
 
