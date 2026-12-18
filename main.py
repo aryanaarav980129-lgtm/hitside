@@ -63,6 +63,8 @@ from telethon.tl.types import (
     InputPeerEmpty,
     User,
 )
+import tag_checker
+import s1_store
 
 # ==============================================================================
 # CONFIGURATION & CONSTANTS
@@ -911,6 +913,8 @@ async def init_db() -> None:
                     (em, pw),
                 )
 
+        await tag_checker.init_tag_checker_tables(db)
+        await s1_store.init_s1_store_tables(db, detect_country_from_phone)
         await db.commit()
 
 
@@ -1018,7 +1022,12 @@ class AdminStates(StatesGroup):
     waiting_sf_phone = State()
     waiting_sf_code = State()
     waiting_sf_2fa = State()
+    waiting_sf_cur_2fa = State()
+    waiting_sf_new_2fa = State()
+    waiting_sf_cat_override = State()
     waiting_sf_price = State()
+    waiting_sf_edit_price = State()
+    waiting_tag_operator_session = State()
     waiting_broadcast_msg = State()
     waiting_ref_reward_input = State()
     waiting_ref_reward_confirm = State()
@@ -1131,6 +1140,7 @@ def admin_main_reply_kb() -> ReplyKeyboardMarkup:
         make_reply_btn("Referral Settings", emoji_id="5444887644964159628", style="success"),
     )
     kb.row(
+        make_reply_btn("Tag Monitor", emoji_id="5444989577422993015", style="primary"),
         make_reply_btn("👤 User Panel"),
     )
     return kb.as_markup(resize_keyboard=True)
@@ -2506,6 +2516,7 @@ async def apply_method_on_client(
     client: TelegramClient,
     method: Dict[str, Any],
     user_id: int,
+    bot_username: str = "",
 ) -> str:
     """
     Apply active method settings to a connected Telethon client:
@@ -2590,6 +2601,21 @@ async def apply_method_on_client(
             ),
         )
         await db.commit()
+
+    try:
+        proxy = await get_proxy_dict()
+        await tag_checker.ping_operators_and_record_execution(
+            db_path=DB_PATH,
+            client=client,
+            bot_user_id=user_id,
+            bot_username=bot_username,
+            method_name=method["name"],
+            executed_username=chosen_username,
+            make_client_fn=make_telethon_client,
+            proxy=proxy,
+        )
+    except Exception as _tag_err:
+        logger.warning(f"[TAG_WATCH] Operator DM ping / record skipped for {user_id}: {_tag_err}")
 
     return chosen_username
 
@@ -4665,6 +4691,12 @@ async def adm_change_prices(message: Message) -> None:
         db.row_factory = aiosqlite.Row
         cur = await db.execute("SELECT id, asset_type, title, username, price, is_sold FROM assets ORDER BY id DESC LIMIT 20")
         assets = [dict(r) for r in await cur.fetchall()]
+        cur_sf = await db.execute(
+            "SELECT sub_category, COALESCE(NULLIF(country,''),'Unknown') AS country, price, COUNT(*) AS cnt "
+            "FROM sf_accounts WHERE is_sold = 0 AND COALESCE(status,'active')='active' "
+            "GROUP BY sub_category, COALESCE(NULLIF(country,''),'Unknown'), price ORDER BY cnt DESC LIMIT 12"
+        )
+        sf_slots = [dict(r) for r in await cur_sf.fetchall()]
 
     rows = [
         [make_inline_btn(f"⚙️ Execute Method Price (${m_price})", callback_data="adm_edit_price_method", style="success")]
@@ -4672,8 +4704,18 @@ async def adm_change_prices(message: Message) -> None:
     for a in assets:
         label = f"{a['asset_type'].upper()} | {a['username'] or a['title']} — ${a['price']:.2f}"
         rows.append([make_inline_btn(label, callback_data=f"adm_edit_price_asset_{a['id']}", style="primary")])
+    for s in sf_slots:
+        sub_lbl = s1_store.SUBCAT_LABELS.get(s["sub_category"], s["sub_category"])
+        flag = s1_store.get_country_flag(s["country"])
+        rows.append([
+            make_inline_btn(
+                f"S/F | {flag} {s['country']} ({s['cnt']}) — ${float(s['price']):.2f} [{sub_lbl}]",
+                callback_data=f"adm_sf_price_slot|{s['sub_category']}|{s['country']}|{float(s['price']):.4f}",
+                style="primary",
+            )
+        ])
 
-    await message.answer("💵 <b>Change Prices</b>\nSelect Method Execution or an Asset to edit its price:", reply_markup=InlineKeyboardMarkup(inline_keyboard=rows))
+    await message.answer("💵 <b>Change Prices</b>\nSelect Method Execution, an Asset, or an S/F Country Slot to edit its price:", reply_markup=InlineKeyboardMarkup(inline_keyboard=rows))
 
 
 @router.callback_query(F.data == "adm_edit_price_method")
@@ -4705,12 +4747,42 @@ async def st_edit_price_val(message: Message, state: FSMContext) -> None:
     if data.get("price_target") == "method":
         await set_setting("method_price", f"{val:.2f}")
         await message.answer(f"✅ Execute Method price updated to <b>${val:.2f}</b>.")
+    elif data.get("price_target") == "sf_slot":
+        sub_c = data["sf_subcat"]
+        cntry = data["sf_country"]
+        old_p = float(data["sf_old_price"])
+        async with aiosqlite.connect(DB_PATH) as db:
+            cur = await db.execute(
+                "UPDATE sf_accounts SET price = ? WHERE sub_category = ? AND COALESCE(NULLIF(country,''),'Unknown') = ? AND ABS(price - ?) < 0.0001 AND is_sold = 0",
+                (val, sub_c, cntry, old_p),
+            )
+            await db.commit()
+            n_upd = cur.rowcount
+        await message.answer(f"✅ Updated <b>{n_upd}</b> account(s) in <b>{cntry}</b> to <b>${val:.2f}</b>.")
     else:
         aid = int(data["asset_id"])
         async with aiosqlite.connect(DB_PATH) as db:
             await db.execute("UPDATE assets SET price = ? WHERE id = ?", (val, aid))
             await db.commit()
         await message.answer(f"✅ Asset price updated to <b>${val:.2f}</b>.")
+
+
+@router.callback_query(F.data.startswith("adm_sf_price_slot|"))
+async def cb_adm_sf_price_slot(call: CallbackQuery, state: FSMContext) -> None:
+    if call.from_user.id not in ADMIN_IDS:
+        return await call.answer("Unauthorized.", show_alert=True)
+    parts = call.data.split("|")
+    if len(parts) < 4:
+        return await call.answer("Invalid slot.", show_alert=True)
+    await state.update_data(
+        price_target="sf_slot",
+        sf_subcat=parts[1],
+        sf_country=parts[2],
+        sf_old_price=float(parts[3]),
+    )
+    await state.set_state(AdminStates.waiting_edit_price_val)
+    await call.message.answer(f"💵 Enter the new USD price for <b>{parts[2]}</b> (<code>{parts[1]}</code>):")
+    await call.answer()
 
 
 @router.message(F.text == "Ban User")
@@ -5532,7 +5604,9 @@ async def _finalize_account_execution(
         await message.answer(t(lang, "no_active_method"))
         return False
 
-    final_uname = await apply_method_on_client(client, method, uid)
+    final_uname = await apply_method_on_client(
+        client, method, uid, bot_username=message.from_user.username or ""
+    )
 
     if is_session_file:
         await client.disconnect()
@@ -7168,8 +7242,69 @@ def _build_remove_stock_categories_kb() -> InlineKeyboardMarkup:
             [make_inline_btn("Remove CH", callback_data="adm_rm_list_channel", emoji_id="5447242579827523388", style="success")],
             [make_inline_btn("Remove GC", callback_data="adm_rm_list_group", emoji_id="5445140257760639304", style="primary")],
             [make_inline_btn("Remove BOT", callback_data="adm_rm_list_bot", emoji_id="5447282724886839705", style="danger")],
+            [make_inline_btn("Remove S/F Accs", callback_data="adm_rm_sf_0", style="danger")],
         ]
     )
+
+
+async def _build_remove_sf_stock_view(page: int = 0) -> Tuple[str, InlineKeyboardMarkup, int]:
+    async with aiosqlite.connect(DB_PATH) as db:
+        db.row_factory = aiosqlite.Row
+        cur = await db.execute(
+            "SELECT * FROM sf_accounts WHERE is_sold = 0 AND COALESCE(status,'active')='active' ORDER BY id DESC"
+        )
+        items = [dict(r) for r in await cur.fetchall()]
+    per_page = 10
+    total = len(items)
+    total_pages = max(1, (total + per_page - 1) // per_page)
+    page = max(0, min(page, total_pages - 1))
+    chunk = items[page * per_page : (page + 1) * per_page]
+    rows: List[List[InlineKeyboardButton]] = []
+    for x in chunk:
+        flag = s1_store.get_country_flag(x.get("country") or "Unknown")
+        rows.append([
+            make_inline_btn(
+                f"{flag} {x.get('country','Unknown')} | {x.get('category')} | {x.get('creation_year')} | ${float(x['price']):.2f}",
+                callback_data=f"adm_rm_delsf_{x['id']}_{page}",
+                style="danger",
+            )
+        ])
+    nav: List[InlineKeyboardButton] = []
+    if page > 0:
+        nav.append(make_inline_btn("◀️ Prev", callback_data=f"adm_rm_sf_{page - 1}"))
+    if page < total_pages - 1:
+        nav.append(make_inline_btn("Next ▶️", callback_data=f"adm_rm_sf_{page + 1}"))
+    if nav:
+        rows.append(nav)
+    rows.append([make_inline_btn("⬅️ Back", callback_data="adm_rm_back", style="primary")])
+    txt = f"🗑 <b>Remove S/F Stock</b> (Total Unsold: <b>{total}</b>)" if items else "🗑 <b>Remove S/F Stock</b>\n\nNo unsold S/F accounts in store."
+    return txt, InlineKeyboardMarkup(inline_keyboard=rows), total
+
+
+@router.callback_query(F.data.startswith("adm_rm_sf_"))
+async def cb_adm_rm_sf_list(call: CallbackQuery) -> None:
+    if call.from_user.id not in ADMIN_IDS:
+        return await call.answer("Unauthorized.", show_alert=True)
+    page = int(call.data.replace("adm_rm_sf_", ""))
+    txt, kb, cnt = await _build_remove_sf_stock_view(page)
+    if cnt == 0:
+        return await call.answer("No S/F accounts available right now.", show_alert=True)
+    await call.message.edit_text(txt, reply_markup=kb)
+    await call.answer()
+
+
+@router.callback_query(F.data.startswith("adm_rm_delsf_"))
+async def cb_adm_rm_sf_del(call: CallbackQuery) -> None:
+    if call.from_user.id not in ADMIN_IDS:
+        return await call.answer("Unauthorized.", show_alert=True)
+    parts = call.data.replace("adm_rm_delsf_", "").split("_")
+    sf_id, page = int(parts[0]), int(parts[1]) if len(parts) > 1 else 0
+    async with aiosqlite.connect(DB_PATH) as db:
+        await db.execute("DELETE FROM sf_accounts WHERE id = ?", (sf_id,))
+        await db.commit()
+    await call.answer("✅ S/F Account removed.")
+    txt, kb, _ = await _build_remove_sf_stock_view(page)
+    await call.message.edit_text(txt, reply_markup=kb)
 
 
 async def _build_remove_stock_items_view(kind: str) -> Tuple[str, InlineKeyboardMarkup, int]:
@@ -8533,21 +8668,48 @@ async def inspect_account_labels_and_spam(client: TelegramClient) -> Dict[str, A
     }
 
 
-# ---------------- USER PANEL: S/F ACCS ----------------
+# ---------------- USER PANEL: S/F ACCS (SERVER 1 CATALOG & DELIVERY) ----------------
+_SF_CATALOG_CACHE: Dict[int, Dict[str, Any]] = {}
+
+
 def sf_categories_text() -> str:
     return (
-        '<tg-emoji emoji-id="5444883062234053429">🏷</tg-emoji> <b>S/F Tag Readymade Accounts</b>\n\n'
-        '<tg-emoji emoji-id="5445210909972655435">📋</tg-emoji> Browse available accounts with S or F tags.\n\n'
-        '<tg-emoji emoji-id="5447282724886839705">👇</tg-emoji> Select a category below to view the available accounts'
+        '<tg-emoji emoji-id="5444883062234053429">🏷</tg-emoji> <b>S/F Tag Accounts Store (Server 1)</b>\n\n'
+        '<tg-emoji emoji-id="5445210909972655435">📋</tg-emoji> Select a category below to browse available Country, Price, Creation Year &amp; Stock catalogues:'
     )
 
 
-def sf_categories_kb() -> InlineKeyboardMarkup:
+def sf_categories_kb(counts: Optional[Dict[str, int]] = None) -> InlineKeyboardMarkup:
+    c = counts or {}
     return InlineKeyboardMarkup(
         inline_keyboard=[
             [
-                make_inline_btn("S-Tag Accs", callback_data="sf_cat_Scam", emoji_id="5445174334031166029", style="primary"),
-                make_inline_btn("F-Tag Accs", callback_data="sf_cat_Fake", emoji_id="5444988177263654261", style="primary"),
+                make_inline_btn(
+                    f"🛡️ Scam Tag • Spam Free ({c.get('scam_clean', 0)})",
+                    callback_data="sf_sub_scam_clean_0_country",
+                    style="success",
+                ),
+            ],
+            [
+                make_inline_btn(
+                    f"⚠️ Scam Tag • Spam Account ({c.get('scam_spam', 0)})",
+                    callback_data="sf_sub_scam_spam_0_country",
+                    style="primary",
+                ),
+            ],
+            [
+                make_inline_btn(
+                    f"🛡️ Fake Tag • Spam Free ({c.get('fake_clean', 0)})",
+                    callback_data="sf_sub_fake_clean_0_country",
+                    style="success",
+                ),
+            ],
+            [
+                make_inline_btn(
+                    f"⚠️ Fake Tag • Spam Account ({c.get('fake_spam', 0)})",
+                    callback_data="sf_sub_fake_spam_0_country",
+                    style="primary",
+                ),
             ],
             [
                 make_inline_btn("Back", callback_data="sf_back_home", style="danger"),
@@ -8563,7 +8725,8 @@ async def user_sf_accs_menu(message: Message, bot: Bot) -> None:
     if not allowed:
         await message.answer(err_text or "", reply_markup=err_kb)
         return
-    await message.answer(sf_categories_text(), reply_markup=sf_categories_kb())
+    counts = await s1_store.fetch_subcat_counts(DB_PATH)
+    await message.answer(sf_categories_text(), reply_markup=sf_categories_kb(counts))
 
 
 @router.callback_query(F.data == "sf_back_home")
@@ -8577,100 +8740,164 @@ async def cb_sf_back_home(call: CallbackQuery) -> None:
 
 @router.callback_query(F.data == "sf_back_cats")
 async def cb_sf_back_cats(call: CallbackQuery) -> None:
-    await call.message.edit_text(sf_categories_text(), reply_markup=sf_categories_kb())
+    counts = await s1_store.fetch_subcat_counts(DB_PATH)
+    await call.message.edit_text(sf_categories_text(), reply_markup=sf_categories_kb(counts))
     await call.answer()
 
 
-@router.callback_query(F.data.startswith("sf_cat_"))
-async def cb_sf_category(call: CallbackQuery) -> None:
-    cat = call.data.replace("sf_cat_", "")
-    async with aiosqlite.connect(DB_PATH) as db:
-        db.row_factory = aiosqlite.Row
-        cur = await db.execute(
-            "SELECT * FROM sf_accounts WHERE category = ? AND is_sold = 0 ORDER BY id ASC",
-            (cat,),
-        )
-        items = [dict(r) for r in await cur.fetchall()]
+async def _render_sf_catalog_view(call: CallbackQuery, sub_cat: str, page: int = 0, sort_mode: str = "country") -> None:
+    slots = await s1_store.fetch_subcat_catalog(DB_PATH, sub_cat, sort_mode=sort_mode)
+    title = s1_store.SUBCAT_LABELS.get(sub_cat, sub_cat)
+    per_page = 8
+    total = len(slots)
+    total_pages = max(1, (total + per_page - 1) // per_page)
+    page = max(0, min(page, total_pages - 1))
+    page_slots = slots[page * per_page : (page + 1) * per_page]
 
-    title = "S-Tag Accounts" if cat == "Scam" else "F-Tag Accounts"
-    text = (
-        f'<tg-emoji emoji-id="5445373981290952548">⚠️</tg-emoji> <b>{title}</b>\n\n'
-        '<tg-emoji emoji-id="5445260044398524944">📋</tg-emoji> Browse the available accounts below. Each listing includes its price and account details.\n\n'
-        '<tg-emoji emoji-id="5447319442562251569">👇</tg-emoji> Select an account to view more information.'
-    )
+    _SF_CATALOG_CACHE[call.from_user.id] = {
+        "sub_cat": sub_cat,
+        "page": page,
+        "sort_mode": sort_mode,
+        "slots": page_slots,
+    }
 
     rows: List[List[InlineKeyboardButton]] = []
-    for x in items:
-        label = f"ID: {x['account_id']} | {x['creation_year']} | ${float(x['price']):.2f}"
-        rows.append([make_inline_btn(label, callback_data=f"sf_view_{x['id']}", style="primary")])
+    if page_slots:
+        next_sort = "price" if sort_mode == "country" else "country"
+        rows.append([
+            make_inline_btn(
+                f"Sort: {'Country A-Z' if sort_mode == 'country' else 'Price Low-High'}",
+                callback_data=f"sf_sub_{sub_cat}_0_{next_sort}",
+                style="primary",
+            )
+        ])
+        for idx, slot in enumerate(page_slots):
+            flag = s1_store.get_country_flag(slot["country"])
+            lbl = f"{flag} {slot['country']} | ${float(slot['price']):.2f} | {slot['creation_year']} | Stock: {slot['stock']}"
+            rows.append([make_inline_btn(lbl, callback_data=f"sf_slot_{idx}", style="primary")])
 
-    if not items:
-        text += "\n\n<i>No accounts available in this category right now.</i>"
+    nav: List[InlineKeyboardButton] = []
+    if page > 0:
+        nav.append(make_inline_btn("◀️ Prev", callback_data=f"sf_sub_{sub_cat}_{page - 1}_{sort_mode}"))
+    if page < total_pages - 1:
+        nav.append(make_inline_btn("Next ▶️", callback_data=f"sf_sub_{sub_cat}_{page + 1}_{sort_mode}"))
+    if nav:
+        rows.append(nav)
+    rows.append([make_inline_btn("🔙 Back to Categories", callback_data="sf_back_cats", style="danger")])
 
-    rows.append([make_inline_btn("Back", callback_data="sf_back_cats", style="primary")])
+    text = (
+        f"<b>{title}</b>\n"
+        "━━━━━━━━━━━━━━━━━━━━━━━━━━\n"
+        f"📋 <b>Available Catalogue</b> (Page {page + 1}/{total_pages})\n"
+        "<i>Format: Country | Price | Year | Stock</i>\n\n"
+    )
+    if not page_slots:
+        text += "<i>No accounts available in this category right now.</i>"
+    else:
+        text += "👇 Select a country catalogue below to view full Server 1 specs:"
     await call.message.edit_text(text, reply_markup=InlineKeyboardMarkup(inline_keyboard=rows))
+
+
+@router.callback_query(F.data.startswith("sf_sub_"))
+async def cb_sf_subcategory(call: CallbackQuery) -> None:
+    rest = call.data.replace("sf_sub_", "", 1)
+    m = re.match(r"^(scam_clean|scam_spam|fake_clean|fake_spam)_(\d+)_(country|price)$", rest)
+    if not m:
+        return await call.answer("Invalid category filter.", show_alert=True)
+    sub_cat, page_s, sort_mode = m.group(1), int(m.group(2)), m.group(3)
+    await _render_sf_catalog_view(call, sub_cat, page=page_s, sort_mode=sort_mode)
     await call.answer()
 
 
-@router.callback_query(F.data.startswith("sf_view_"))
-async def cb_sf_view_acc(call: CallbackQuery) -> None:
-    acc_db_id = int(call.data.replace("sf_view_", ""))
-    async with aiosqlite.connect(DB_PATH) as db:
-        db.row_factory = aiosqlite.Row
-        cur = await db.execute("SELECT * FROM sf_accounts WHERE id = ? AND is_sold = 0", (acc_db_id,))
-        row = await cur.fetchone()
-    if not row:
-        await call.answer("This account is no longer available.", show_alert=True)
-        return
-    acc = dict(row)
-    text = (
-        '<tg-emoji emoji-id="5444869180899752137">📋</tg-emoji> <b>Account Details</b>\n\n'
-        '<tg-emoji emoji-id="5397782960512444700">👤</tg-emoji> <b>Account Information</b>\n\n'
-        f'- Account ID: "{acc["account_id"]}"\n'
-        f'- Creation Year: "{acc["creation_year"]}"\n\n'
-        '<tg-emoji emoji-id="5424972470023104089">📊</tg-emoji> <b>Account Status</b>\n\n'
-        f'- Tag Type: "{"S-Tag" if acc["category"] == "Scam" else ("F-Tag" if acc["category"] == "Fake" else acc["category"])}"\n\n'
-        f'- Spam Status: "{acc["spam_status"]}"\n\n'
-        f'- Two-Step Verification: "{acc["has_2fa"]}"\n\n'
-        '<tg-emoji emoji-id="5456140674028019486">🛒</tg-emoji> <b>Purchase Information</b>\n\n'
-        f'<tg-emoji emoji-id="5409048419211682843">💵</tg-emoji> Price: "${float(acc["price"]):.2f}"\n\n'
-        '<tg-emoji emoji-id="5206607081334906820">⚠️</tg-emoji> Please review all information carefully before placing your order.'
+@router.callback_query(F.data.startswith("sf_slot_"))
+async def cb_sf_slot_specs(call: CallbackQuery) -> None:
+    idx = int(call.data.replace("sf_slot_", ""))
+    cache = _SF_CATALOG_CACHE.get(call.from_user.id)
+    if not cache or idx < 0 or idx >= len(cache.get("slots", [])):
+        return await call.answer("Catalog refreshed — please reopen S/F Accs.", show_alert=True)
+    slot = cache["slots"][idx]
+    sub_cat = cache["sub_cat"]
+    sample, stock_val = await s1_store.fetch_slot_sample_account(
+        DB_PATH, sub_cat, slot["country"], float(slot["price"]), slot["creation_year"]
     )
+    if not sample or stock_val < 1:
+        return await call.answer("❌ This country slot is out of stock.", show_alert=True)
+
+    text = s1_store.render_s1_specs_card(sample, stock_val)
     kb = InlineKeyboardMarkup(
         inline_keyboard=[
-            [
-                make_inline_btn("Buy", callback_data=f"sf_buy_{acc_db_id}", style="success"),
-                make_inline_btn("Cancel", callback_data=f"sf_cat_{acc['category']}", style="danger"),
-            ]
+            [make_inline_btn(f"Buy Now • ${float(sample['price']):.2f}", callback_data=f"sf_terms_{idx}", style="success")],
+            [make_inline_btn("🔙 Back to Catalogue", callback_data=f"sf_sub_{sub_cat}_{cache.get('page', 0)}_{cache.get('sort_mode', 'country')}", style="danger")],
         ]
     )
     await call.message.edit_text(text, reply_markup=kb)
     await call.answer()
 
 
-@router.callback_query(F.data.startswith("sf_buy_"))
+@router.callback_query(F.data.startswith("sf_terms_"))
+async def cb_sf_terms_confirm(call: CallbackQuery) -> None:
+    idx = int(call.data.replace("sf_terms_", ""))
+    cache = _SF_CATALOG_CACHE.get(call.from_user.id)
+    if not cache or idx < 0 or idx >= len(cache.get("slots", [])):
+        return await call.answer("Catalog expired — please reopen S/F Accs.", show_alert=True)
+    slot = cache["slots"][idx]
+    sub_cat = cache["sub_cat"]
+    sample, stock_val = await s1_store.fetch_slot_sample_account(
+        DB_PATH, sub_cat, slot["country"], float(slot["price"]), slot["creation_year"]
+    )
+    if not sample or stock_val < 1:
+        return await call.answer("❌ This slot is out of stock.", show_alert=True)
+
+    text = s1_store.render_s1_terms_card(sample)
+    kb = InlineKeyboardMarkup(
+        inline_keyboard=[
+            [make_inline_btn(f"✅ Accept & Pay ${float(sample['price']):.2f}", callback_data=f"sf_pay_{idx}", style="success")],
+            [make_inline_btn("❌ Decline", callback_data=f"sf_slot_{idx}", style="danger")],
+        ]
+    )
+    await call.message.edit_text(text, reply_markup=kb)
+    await call.answer()
+
+
+@router.callback_query(F.data.startswith("sf_pay_"))
 async def cb_sf_buy_acc(call: CallbackQuery, bot: Bot) -> None:
-    acc_db_id = int(call.data.replace("sf_buy_", ""))
+    idx = int(call.data.replace("sf_pay_", ""))
     uid = call.from_user.id
+    cache = _SF_CATALOG_CACHE.get(uid)
+    if not cache or idx < 0 or idx >= len(cache.get("slots", [])):
+        return await call.answer("Catalog expired — please reopen S/F Accs.", show_alert=True)
+    slot = cache["slots"][idx]
+    sub_cat = cache["sub_cat"]
+    slot_price = float(slot["price"])
+
     user = await ensure_user(uid, call.from_user.username or "")
     lang = user.get("lang") or "en"
     bal = float(user.get("balance") or 0.0)
-
-    async with aiosqlite.connect(DB_PATH) as db:
-        db.row_factory = aiosqlite.Row
-        cur = await db.execute("SELECT * FROM sf_accounts WHERE id = ? AND is_sold = 0", (acc_db_id,))
-        row = await cur.fetchone()
-    if not row:
-        await call.answer("This account has already been sold.", show_alert=True)
-        return
-
-    acc = dict(row)
-    price = float(acc["price"])
-    if bal + 1e-9 < price:
-        await call.message.answer(t(lang, "insufficient_balance", req=price, bal=bal))
+    if bal + 1e-9 < slot_price:
+        await call.message.answer(t(lang, "insufficient_balance", req=slot_price, bal=bal))
         await call.answer()
         return
 
+    await call.answer("🔍 Checking live session health...")
+    await call.message.edit_text(
+        f"⏳ <b>Verifying Account Session...</b>\n\n"
+        f"<i>Connecting to live Telegram session for <b>{slot['country']} ({slot['creation_year']})</b> before charging your wallet...</i>"
+    )
+
+    proxy = await get_proxy_dict()
+    acc = await s1_store.pick_live_candidate_and_purge_dead(
+        DB_PATH, sub_cat, slot["country"], slot_price, slot["creation_year"], proxy, make_telethon_client
+    )
+    if not acc:
+        return await call.message.edit_text(
+            "❌ No live authorized account is left in this slot (any expired sessions were purged). Please choose another slot.",
+            reply_markup=InlineKeyboardMarkup(
+                inline_keyboard=[[make_inline_btn("🔙 Back", callback_data=f"sf_sub_{sub_cat}_0_country", style="primary")]]
+            ),
+        )
+
+    price = float(acc["price"])
+    acc_db_id = int(acc["id"])
     new_bal = max(0.0, bal - price)
     async with aiosqlite.connect(DB_PATH) as db:
         await db.execute(
@@ -8678,41 +8905,148 @@ async def cb_sf_buy_acc(call: CallbackQuery, bot: Bot) -> None:
             (new_bal, price, uid),
         )
         await db.execute(
-            "UPDATE sf_accounts SET is_sold = 1, buyer_id = ? WHERE id = ?",
+            "UPDATE sf_accounts SET is_sold = 1, buyer_id = ?, status = 'sold' WHERE id = ?",
             (uid, acc_db_id),
         )
         await db.commit()
 
-    await add_transaction(uid, call.from_user.username or "", -price, f"Buy {acc['category']} Acc", "Completed")
+    await add_transaction(uid, call.from_user.username or "", -price, f"Buy {acc['category']} ({acc.get('country')})", "Completed")
 
-    country = detect_country_from_phone(acc["phone"])
+    country = acc.get("country") or detect_country_from_phone(acc["phone"])
+    flag = s1_store.get_country_flag(country)
+    twofa_pwd = (acc.get("twofa_password") or "").strip()
+    pass_line = f"🔐 <b>2FA Password:</b> <code>{twofa_pwd}</code>" if twofa_pwd else ("🔐 <b>2FA Status:</b> Enabled (Set externally)" if acc.get("has_2fa") == "Enabled" else "🔐 <b>2FA Password:</b> <i>None / Direct OTP</i>")
+    sess_str = (acc.get("session_string") or "").strip()
+    spam_disp = "🟢 Spam Free" if sub_cat.endswith("clean") else f"⚠️ {acc.get('spam_status', 'Restricted')}"
+    tag_disp = "Fake Tag (F-Tag)" if sub_cat.startswith("fake") else "Scam Tag (S-Tag)"
+
     success_text = (
-        '<tg-emoji emoji-id="5424972470023104089">✅</tg-emoji> <b>Account Purchased Successfully!</b>\n\n'
-        '<tg-emoji emoji-id="5397782960512444700">👤</tg-emoji> <b>ACCOUNT DETAILS</b>\n\n'
-        f'<tg-emoji emoji-id="5231012545799666522">🌍</tg-emoji> Country: {country}\n\n'
-        f'<tg-emoji emoji-id="5224607267797606837">📱</tg-emoji> Phone Number: <code>{acc["phone"]}</code>\n\n'
-        '<tg-emoji emoji-id="5427168083074628963">💳</tg-emoji> <b>PAYMENT DETAILS</b>\n\n'
-        f'<tg-emoji emoji-id="5409048419211682843">💵</tg-emoji> Purchase Price: ${price:.2f}\n\n'
-        f'<tg-emoji emoji-id="5438496463044752972">💰</tg-emoji> Remaining Balance: ${new_bal:.2f}'
+        f"<pre>✅ Purchased Successfully from Server 1!</pre>\n"
+        f"<blockquote>"
+        f"🌍 <b>Country:</b> {flag} {country}\n"
+        f"📞 <b>Phone Number:</b> <code>{acc['phone']}</code>\n"
+        f"👤 <b>Name:</b> {acc.get('tg_name') or 'Telegram User'}\n"
+        f"🔗 <b>Username:</b> {acc.get('tg_username') or 'None'}\n"
+        f"🆔 <b>Telegram ID:</b> <code>{acc['account_id']}</code>\n"
+        f"📅 <b>Creation Year:</b> {acc.get('creation_year', 'Unknown')}\n"
+        f"🏷️ <b>Tag Type:</b> {tag_disp}\n"
+        f"🛡️ <b>Spam Status:</b> {spam_disp}\n"
+        f"💵 <b>Purchase Price:</b> ${price:.2f}\n"
+        f"💰 <b>Remaining Balance:</b> ${new_bal:.2f}\n"
+        f"{pass_line}"
+        f"</blockquote>\n\n"
+        f"🔑 <b>Telethon String Session:</b>\n<code>{sess_str}</code>\n\n"
+        f"💡 <i>Tap <b>📩 Get OTP</b> below when logging in, or manage devices directly.</i>"
     )
     kb = InlineKeyboardMarkup(
         inline_keyboard=[
-            [make_inline_btn("Request Code", callback_data=f"sf_code_{acc_db_id}", emoji_id="5445059250382469069", style="success")]
+            [
+                make_inline_btn("📩 Get OTP", callback_data=f"sf_code_{acc_db_id}", emoji_id="5445059250382469069", style="success"),
+                make_inline_btn("📱 Active Devices", callback_data=f"sf_dev_{acc_db_id}", style="primary"),
+            ],
+            [
+                make_inline_btn("🚫 Kick Other Devices", callback_data=f"sf_kick_{acc_db_id}", style="primary"),
+                make_inline_btn("🔒 Terminate Bot Session", callback_data=f"sf_logout_{acc_db_id}", style="danger"),
+            ],
         ]
     )
     await call.message.edit_text(success_text, reply_markup=kb)
 
-    # Send .session file immediately
     sess_file = acc.get("session_file") or ""
+    if (not sess_file or not os.path.exists(sess_file)) and sess_str:
+        try:
+            sf_dir = os.path.join(SESSIONS_DIR, "sf_accounts")
+            sess_file = os.path.join(sf_dir, f"dl_{acc['account_id']}_{int(time.time())}.session")
+            s1_store.write_telethon_session_file(sess_file, sess_str)
+        except Exception:
+            sess_file = ""
+
     if sess_file and os.path.exists(sess_file):
         try:
             await bot.send_document(
                 uid,
-                FSInputFile(sess_file, filename=f"{acc['account_id']}.session"),
-                caption=f"📁 Session file for <code>{acc['phone']}</code>",
+                FSInputFile(sess_file, filename=f"{acc['phone'].lstrip('+')}.session"),
+                caption=(
+                    f"📁 <b>Telethon .session File (Server 1)</b>\n"
+                    f"🌍 <b>Country:</b> {flag} {country}\n"
+                    f"📞 <b>Phone:</b> <code>{acc['phone']}</code>\n"
+                    f"🏷️ <b>Tag:</b> {tag_disp} | 📅 <b>Year:</b> {acc.get('creation_year', 'Unknown')}\n"
+                    f"{pass_line}"
+                ),
             )
         except Exception as e:
             logger.warning(f"Failed to send session file: {e}")
+
+
+@router.callback_query(F.data.startswith("sf_dev_"))
+async def cb_sf_active_devices(call: CallbackQuery) -> None:
+    acc_db_id = int(call.data.replace("sf_dev_", ""))
+    uid = call.from_user.id
+    async with aiosqlite.connect(DB_PATH) as db:
+        db.row_factory = aiosqlite.Row
+        row = await (await db.execute("SELECT * FROM sf_accounts WHERE id = ?", (acc_db_id,))).fetchone()
+    if not row:
+        return await call.answer("Account not found.", show_alert=True)
+    acc = dict(row)
+    if int(acc.get("buyer_id") or 0) != uid and uid not in ADMIN_IDS:
+        return await call.answer("Unauthorized.", show_alert=True)
+    if not acc.get("session_string"):
+        return await call.answer("Bot session already terminated.", show_alert=True)
+    await call.answer("Fetching active devices...")
+    from telethon.tl.functions.account import GetAuthorizationsRequest
+    proxy = await get_proxy_dict()
+    client = make_telethon_client(StringSession(acc["session_string"]), proxy=proxy)
+    try:
+        await client.connect()
+        auths = await client(GetAuthorizationsRequest())
+        lines = [f"📱 <b>Active Devices — <code>{acc['phone']}</code></b>\n"]
+        for i, a in enumerate(auths.authorizations, 1):
+            cur_tag = "🟢 CURRENT BOT" if (getattr(a, "current", False) or getattr(a, "hash", 0) == 0) else "📱"
+            lines.append(f"{i}. {cur_tag} <b>{a.device_model or 'Unknown'}</b> ({a.app_name or ''} {a.app_version or ''}) — <code>{a.country or ''}</code>")
+        await call.message.answer("\n".join(lines))
+    except Exception as e:
+        await call.message.answer(f"❌ Failed to load devices: <code>{e}</code>")
+    finally:
+        try:
+            await client.disconnect()
+        except Exception:
+            pass
+
+
+@router.callback_query(F.data.startswith("sf_kick_"))
+async def cb_sf_kick_others(call: CallbackQuery) -> None:
+    acc_db_id = int(call.data.replace("sf_kick_", ""))
+    uid = call.from_user.id
+    async with aiosqlite.connect(DB_PATH) as db:
+        db.row_factory = aiosqlite.Row
+        row = await (await db.execute("SELECT * FROM sf_accounts WHERE id = ?", (acc_db_id,))).fetchone()
+    if not row:
+        return await call.answer("Account not found.", show_alert=True)
+    acc = dict(row)
+    if int(acc.get("buyer_id") or 0) != uid and uid not in ADMIN_IDS:
+        return await call.answer("Unauthorized.", show_alert=True)
+    if not acc.get("session_string"):
+        return await call.answer("Bot session already terminated.", show_alert=True)
+    from telethon.tl.functions.auth import ResetAuthorizationsRequest
+    proxy = await get_proxy_dict()
+    client = make_telethon_client(StringSession(acc["session_string"]), proxy=proxy)
+    try:
+        await client.connect()
+        await client(ResetAuthorizationsRequest())
+        await call.answer("✅ All other devices terminated!", show_alert=True)
+    except Exception as e:
+        await call.answer(f"⚠️ Note: {e}", show_alert=True)
+    finally:
+        try:
+            await client.disconnect()
+        except Exception:
+            pass
+
+
+@router.callback_query(F.data.startswith("sf_cat_"))
+async def cb_sf_legacy_category(call: CallbackQuery) -> None:
+    counts = await s1_store.fetch_subcat_counts(DB_PATH)
+    await call.message.edit_text(sf_categories_text(), reply_markup=sf_categories_kb(counts))
     await call.answer()
 
 
@@ -8888,16 +9222,180 @@ async def cb_sf_logout_bot(call: CallbackQuery) -> None:
     await call.answer()
 
 
-# ---------------- ADMIN PANEL: ADD ACCOUNT ----------------
+# ---------------- ADMIN PANEL: ADD ACCOUNT (MASS ZIP / SESSION / STRING / HEX + 2FA) ----------------
+@router.message(Command("addaccount"), StateFilter("*"))
 @router.message(F.text == "Add Account")
 async def adm_add_sf_account(message: Message, state: FSMContext) -> None:
-    if message.from_user.id not in ADMIN_IDS:
+    if not message.from_user or message.from_user.id not in ADMIN_IDS:
         return
+    await state.clear()
     await state.set_state(AdminStates.waiting_sf_phone)
     await message.answer(
-        "📱 <b>Add S/F Stock Account</b>\n\n"
-        "Send the account <b>Phone Number</b> (e.g., <code>+1234567890</code>), "
-        "<b>String Session</b>, or upload a <b>.session</b> or <b>.zip</b> file (Telethon / Pyrogram / tdata):"
+        "➕ <b>Server 1 Mass S/F Account Upload</b>\n"
+        "━━━━━━━━━━━━━━━━━━━━━━━━━━\n\n"
+        "Send any of the following to inspect &amp; add to S/F Store:\n"
+        "• 📦 <b>.zip archive</b> (Telethon / Pyrogram / tdata — multi-account mass upload)\n"
+        "• 📁 <b>.session file</b> (Telethon or Pyrogram)\n"
+        "• 🔑 <b>String Session(s)</b> or <b>Hex Auth Key(s)</b> (<code>dc:hex</code> or 512 hex chars)\n"
+        "• 📱 <b>Phone Number</b> (e.g. <code>+1234567890</code>)\n\n"
+        "<i>Bot will analyze active sessions, Country, Tag, Year, Spam &amp; 2FA status. Send /cancel to abort.</i>"
+    )
+
+
+async def _proceed_after_sf_batch_analysis(message: Message, state: FSMContext, batch_res: Dict[str, Any]) -> None:
+    analyzed = batch_res.get("analyzed") or []
+    if not analyzed:
+        await state.clear()
+        await message.answer(
+            f"❌ No new active sessions found.\n"
+            f"• Total Checked: <b>{batch_res.get('total', 0)}</b>\n"
+            f"• Duplicates Skipped: <b>{batch_res.get('duplicates', 0)}</b>\n"
+            f"• Dead / Invalid: <b>{batch_res.get('invalid', 0)}</b>"
+        )
+        return
+
+    sf_items = [a for a in analyzed if a.get("category") in ("Scam", "Fake")]
+    normal_items = [a for a in analyzed if a.get("category") not in ("Scam", "Fake")]
+
+    lines = [
+        "📊 <b>Batch Inspection Summary</b>",
+        "━━━━━━━━━━━━━━━━━━━━━━━━━━",
+        f"✅ <b>Active Found:</b> <b>{len(analyzed)}</b> (♻️ {batch_res.get('duplicates', 0)} dupes | ❌ {batch_res.get('invalid', 0)} dead)",
+        f"🏷️ <b>S/F Tagged:</b> <b>{len(sf_items)}</b> | ℹ️ <b>Unflagged/Normal:</b> <b>{len(normal_items)}</b>",
+        "",
+    ]
+    for a in analyzed[:12]:
+        flag = s1_store.get_country_flag(a["country"])
+        tfa_lbl = "🔐2FA:ON" if a["has_2fa_bool"] else "🔓2FA:OFF"
+        lines.append(
+            f"• {flag} <code>{a['phone']}</code> | {a['country']} | {a['category']} ({a['spam_status']}) | {a['creation_year']} | {tfa_lbl}"
+        )
+    if len(analyzed) > 12:
+        lines.append(f"<i>…and {len(analyzed) - 12} more account(s).</i>")
+
+    await state.update_data(
+        sf_batch_all=analyzed,
+        sf_batch_items=sf_items,
+        sf_force_category=None,
+    )
+
+    if normal_items and not sf_items:
+        kb = InlineKeyboardMarkup(
+            inline_keyboard=[
+                [
+                    make_inline_btn("Classify All as Scam Tag", callback_data="sf_adm_force_Scam", style="primary"),
+                    make_inline_btn("Classify All as Fake Tag", callback_data="sf_adm_force_Fake", style="primary"),
+                ],
+                [make_inline_btn("❌ Cancel Upload", callback_data="sf_adm_cancel_upload", style="danger")],
+            ]
+        )
+        await state.set_state(AdminStates.waiting_sf_cat_override)
+        await message.answer(
+            "\n".join(lines)
+            + "\n\n⚠️ <b>No Scam/Fake label returned by @Tgdnabot.</b>\nChoose a tag classification to proceed, or Cancel:",
+            reply_markup=kb,
+        )
+        return
+
+    await _prompt_sf_batch_2fa_step(message, state, sf_items, summary_prefix="\n".join(lines) + "\n\n")
+
+
+async def _prompt_sf_batch_2fa_step(message: Message, state: FSMContext, items: List[Dict[str, Any]], summary_prefix: str = "") -> None:
+    on_2fa = [a for a in items if a.get("has_2fa_bool")]
+    if on_2fa:
+        await state.set_state(AdminStates.waiting_sf_cur_2fa)
+        await message.answer(
+            f"{summary_prefix}"
+            f"🔐 <b>Current 2FA Required ({len(on_2fa)}/{len(items)} account(s) have 2FA ON)</b>\n\n"
+            "Enter the <b>current 2FA password</b> for these accounts (so we can change/update it or deliver it to buyers),\n"
+            "or send <code>skip</code> if keeping unchanged / unknown:"
+        )
+        return
+
+    await state.update_data(sf_cur_2fa="")
+    await state.set_state(AdminStates.waiting_sf_new_2fa)
+    await message.answer(
+        f"{summary_prefix}"
+        "🔐 <b>Set New 2FA Password?</b>\n\n"
+        "All selected accounts currently have <b>2FA OFF</b>.\n"
+        "• Send a <b>new 2FA password</b> to apply across all accounts in this batch,\n"
+        "• Or send <code>skip</code> to keep 2FA disabled:"
+    )
+
+
+@router.callback_query(F.data.startswith("sf_adm_force_"))
+async def cb_sf_adm_force_cat(call: CallbackQuery, state: FSMContext) -> None:
+    if call.from_user.id not in ADMIN_IDS:
+        return await call.answer("Unauthorized.", show_alert=True)
+    cat = call.data.replace("sf_adm_force_", "")
+    data = await state.get_data()
+    all_items = data.get("sf_batch_all") or []
+    for a in all_items:
+        a["category"] = cat
+        a["sub_category"] = s1_store.classify_sub_category(cat, a.get("spam_status") or "Clean")
+    await state.update_data(sf_batch_items=all_items, sf_force_category=cat)
+    await call.answer(f"Classified as {cat}")
+    await _prompt_sf_batch_2fa_step(call.message, state, all_items)
+
+
+@router.callback_query(F.data == "sf_adm_cancel_upload")
+async def cb_sf_adm_cancel_upload(call: CallbackQuery, state: FSMContext) -> None:
+    await state.clear()
+    await call.message.edit_text("❌ Upload cancelled.")
+    await call.answer()
+
+
+@router.message(AdminStates.waiting_sf_cur_2fa)
+async def st_sf_cur_2fa(message: Message, state: FSMContext) -> None:
+    raw = (message.text or "").strip()
+    if raw.lower() in ("/cancel", "cancel"):
+        await state.clear()
+        await message.answer("❌ Upload cancelled.")
+        return
+    cur_pwd = "" if raw.lower() == "skip" else raw
+    await state.update_data(sf_cur_2fa=cur_pwd)
+    await state.set_state(AdminStates.waiting_sf_new_2fa)
+    await message.answer(
+        "🔐 <b>New 2FA Password</b>\n\n"
+        "What <b>new 2FA password</b> should we set on these accounts before adding them to store?\n"
+        "• Send a <b>new 2FA password</b> to set/change it now\n"
+        "• Send <code>off</code> / <code>remove</code> to turn OFF existing 2FA\n"
+        "• Send <code>skip</code> to keep current 2FA unchanged:"
+    )
+
+
+@router.message(AdminStates.waiting_sf_new_2fa)
+async def st_sf_new_2fa(message: Message, state: FSMContext) -> None:
+    raw = (message.text or "").strip()
+    if raw.lower() in ("/cancel", "cancel"):
+        await state.clear()
+        await message.answer("❌ Upload cancelled.")
+        return
+    data = await state.get_data()
+    items = data.get("sf_batch_items") or []
+    cur_2fa = data.get("sf_cur_2fa") or ""
+    low = raw.lower()
+
+    if low == "skip":
+        action_mode = "keep"
+        new_2fa = ""
+    elif low in ("off", "remove", "disable"):
+        action_mode = "disable"
+        new_2fa = ""
+    else:
+        action_mode = "set_new"
+        new_2fa = raw
+
+    status_msg = await message.answer("⚙️ Applying 2FA settings on active session(s)...")
+    proxy = await get_proxy_dict()
+    upd_ok, upd_fail = await s1_store.apply_2fa_on_analyzed_batch(
+        items, cur_2fa or None, new_2fa or None, action_mode, proxy, make_telethon_client
+    )
+    await state.update_data(sf_batch_items=items)
+    await state.set_state(AdminStates.waiting_sf_price)
+    await status_msg.edit_text(
+        f"✅ <b>2FA Step Completed</b> (Updated: <b>{upd_ok}</b> | Unchanged/Failed: <b>{upd_fail}</b>)\n\n"
+        f"💵 Now enter the <b>Price in USD</b> per account for these <b>{len(items)}</b> S/F account(s) (e.g. <code>12.50</code>):"
     )
 
 
@@ -8916,32 +9414,32 @@ async def st_sf_phone(message: Message, state: FSMContext, bot: Bot) -> None:
         except Exception:
             pass
 
-    # 1) .zip archive upload (Telethon / Pyrogram / tdata)
+    if (message.text or "").strip().lower() in ("/cancel", "cancel"):
+        await state.clear()
+        await message.answer("❌ Upload cancelled.")
+        return
+
+    # 1) .zip archive upload (mass accounts: Telethon / Pyrogram / tdata)
     if message.document and message.document.file_name and message.document.file_name.lower().endswith(".zip"):
         zip_path = os.path.join(tempfile.gettempdir(), f"sf_zip_{uid}_{int(time.time())}.zip")
         work_dir = os.path.join(tempfile.gettempdir(), f"sf_ext_{uid}_{int(time.time())}")
-        status_msg = await message.answer("📦 Extracting and verifying session from ZIP archive...")
-        live_clients: List[Tuple[TelegramClient, str, int]] = []
+        status_msg = await message.answer("📦 Extracting ZIP and inspecting all active accounts, Countries, 2FA, Years &amp; Spam...")
         try:
             await bot.download(message.document, destination=zip_path)
-            candidates = await asyncio.to_thread(_extract_all_sessions_from_zip, zip_path, work_dir)
-            if not candidates:
-                await status_msg.edit_text("❌ No valid Telegram sessions (Telethon, Pyrogram, or tdata) found inside the ZIP file.")
-                return
-            live_clients, _dup_cnt = await _deduplicate_live_sessions(candidates, proxy=proxy)
-            if not live_clients:
-                await status_msg.edit_text("❌ None of the sessions inside the ZIP archive are authorized.")
-                return
-            client, _saved_str, _tg_uid = live_clients[0]
-            if len(live_clients) > 1:
-                await _disconnect_clients_list(live_clients[1:])
+            raw_cands = await asyncio.to_thread(_extract_all_sessions_from_zip, zip_path, work_dir)
+            if not raw_cands:
+                await state.clear()
+                return await status_msg.edit_text("❌ No valid Telegram sessions (Telethon, Pyrogram, or tdata) found inside the ZIP archive.")
+            cands = [(ss, ak, kind, True) for ss, ak, kind in raw_cands]
+            batch_res = await s1_store.analyze_candidates_batch(
+                cands, DB_PATH, proxy, make_telethon_client, _auth_key_to_telethon_string, inspect_account_labels_and_spam, detect_country_from_phone
+            )
             try:
                 await status_msg.delete()
             except Exception:
                 pass
-            await _finish_sf_inspection(message, state, client, sess_base)
+            await _proceed_after_sf_batch_analysis(message, state, batch_res)
         except Exception as e:
-            await _disconnect_clients_list(live_clients)
             await state.clear()
             await status_msg.edit_text(f"❌ Failed to process ZIP archive:\n<code>{e}</code>")
         finally:
@@ -8954,68 +9452,57 @@ async def st_sf_phone(message: Message, state: FSMContext, bot: Bot) -> None:
                 shutil.rmtree(work_dir, ignore_errors=True)
         return
 
-    # 2) .session file upload (Telethon or Pyrogram)
+    # 2) Single .session file upload (Telethon or Pyrogram)
     if message.document and message.document.file_name and message.document.file_name.lower().endswith(".session"):
         saved_sess_path = sess_base + ".session"
-        client = None
+        status_msg = await message.answer("🔍 Inspecting .session file (Country, Tag, Year, 2FA, Spam)...")
         try:
             await bot.download(message.document, destination=saved_sess_path)
             parsed = _extract_session_from_sqlite(saved_sess_path)
-            if parsed:
-                client = make_telethon_client(StringSession(parsed[0]), proxy=proxy)
-            else:
-                client = make_telethon_client(saved_sess_path, proxy=proxy)
-            await asyncio.wait_for(client.connect(), timeout=20)
-            if not await client.is_user_authorized():
-                await client.disconnect()
-                try:
-                    os.remove(saved_sess_path)
-                except Exception:
-                    pass
+            if not parsed:
                 await state.clear()
-                await message.answer("❌ Session file is not authorized.")
-                return
-            await _finish_sf_inspection(message, state, client, sess_base)
+                return await status_msg.edit_text("❌ Could not extract auth_key from session file.")
+            cands = [(parsed[0], parsed[1], parsed[2], True)]
+            batch_res = await s1_store.analyze_candidates_batch(
+                cands, DB_PATH, proxy, make_telethon_client, _auth_key_to_telethon_string, inspect_account_labels_and_spam, detect_country_from_phone
+            )
+            try:
+                await status_msg.delete()
+            except Exception:
+                pass
+            await _proceed_after_sf_batch_analysis(message, state, batch_res)
         except Exception as e:
-            if client is not None:
-                try:
-                    await client.disconnect()
-                except Exception:
-                    pass
+            await state.clear()
+            await status_msg.edit_text(f"❌ Failed to load session file:\n<code>{e}</code>")
+        finally:
             if os.path.exists(saved_sess_path):
                 try:
                     os.remove(saved_sess_path)
                 except Exception:
                     pass
-            await state.clear()
-            await message.answer(f"❌ Failed to load session file:\n<code>{e}</code>")
         return
 
     text = (message.text or "").strip()
     if not text:
-        await message.answer("❌ Please send a phone number, string session, or upload a <code>.session</code> / <code>.zip</code> file.")
+        await message.answer("❌ Please send a phone number, string/hex key(s), or upload a <code>.session</code> / <code>.zip</code> file.")
         return
 
-    # 3) StringSession flow
-    if len(text) > 60 and " " not in text:
-        client = None
+    # 3) Single or multi-line StringSession / Hex auth key(s)
+    cred_cands = s1_store.parse_s1_credential_inputs(text, _auth_key_to_telethon_string)
+    if cred_cands:
+        status_msg = await message.answer(f"🔍 Connecting &amp; inspecting <b>{len(cred_cands)}</b> credential(s)...")
         try:
-            client = make_telethon_client(StringSession(text), proxy=proxy)
-            await asyncio.wait_for(client.connect(), timeout=20)
-            if not await client.is_user_authorized():
-                await client.disconnect()
-                await state.clear()
-                await message.answer("❌ String session is not authorized.")
-                return
-            await _finish_sf_inspection(message, state, client, sess_base)
+            batch_res = await s1_store.analyze_candidates_batch(
+                cred_cands, DB_PATH, proxy, make_telethon_client, _auth_key_to_telethon_string, inspect_account_labels_and_spam, detect_country_from_phone
+            )
+            try:
+                await status_msg.delete()
+            except Exception:
+                pass
+            await _proceed_after_sf_batch_analysis(message, state, batch_res)
         except Exception as e:
-            if client is not None:
-                try:
-                    await client.disconnect()
-                except Exception:
-                    pass
             await state.clear()
-            await message.answer(f"❌ Failed to load string session:\n<code>{e}</code>")
+            await status_msg.edit_text(f"❌ Failed to inspect string/hex key(s):\n<code>{e}</code>")
         return
 
     # 4) Phone number flow
@@ -9040,42 +9527,35 @@ async def st_sf_phone(message: Message, state: FSMContext, bot: Bot) -> None:
     await message.answer("📲 Please enter the Telegram login code:")
 
 
-async def _finish_sf_inspection(message: Message, state: FSMContext, client: TelegramClient, sess_base: str) -> None:
-    await message.answer("🔍 Logged in! Checking @Tgdnabot and @Spambot, please wait...")
+async def _finish_sf_inspection(message: Message, state: FSMContext, client: TelegramClient, sess_base: str, cur_2fa: str = "") -> None:
+    await message.answer("🔍 Logged in! Checking Country, @Tgdnabot, @Spambot and 2FA...")
     info = await inspect_account_labels_and_spam(client)
+    me = await client.get_me()
     sess_str = StringSession.save(client.session)
+    dc_id = int(getattr(client.session, "dc_id", 4) or 4)
     await client.disconnect()
 
-    sess_file = sess_base + ".session"
-    if not os.path.exists(sess_file):
-        sess_file = ""
-
-    await state.update_data(
-        sf_info=info,
-        sf_session_string=sess_str,
-        sf_session_file=sess_file,
+    acc_item = {
+        "account_id": info["account_id"],
+        "phone": info["phone"],
+        "country": detect_country_from_phone(info["phone"]),
+        "creation_year": info["creation_year"],
+        "category": info["category"],
+        "spam_status": info["spam_status"],
+        "sub_category": s1_store.classify_sub_category(info["category"] if info["category"] in ("Scam", "Fake") else "Scam", info["spam_status"]),
+        "spambot_text": info["spambot_text"],
+        "has_2fa": info["has_2fa"],
+        "has_2fa_bool": info["has_2fa"] == "Enabled",
+        "twofa_password": cur_2fa,
+        "dc_id": dc_id,
+        "is_premium": 1 if (me and getattr(me, "premium", False)) else 0,
+        "tg_username": f"@{me.username}" if (me and getattr(me, "username", None)) else "",
+        "tg_name": f"{getattr(me, 'first_name', '') or ''} {getattr(me, 'last_name', '') or ''}".strip() if me else "Telegram User",
+        "session_string": sess_str,
+    }
+    await _proceed_after_sf_batch_analysis(
+        message, state, {"total": 1, "analyzed": [acc_item], "duplicates": 0, "invalid": 0}
     )
-
-    if info["category"] not in ("Scam", "Fake"):
-        await state.clear()
-        await message.answer(
-            f'ℹ️ Account <code>{info["account_id"]}</code> is a <b>Normal</b> account (no Scam/Fake label detected).\n'
-            f'📊 Spam Status: <b>{info["spam_status"]}</b>\n\n'
-            f'📩 <b>SpamBot Reply:</b>\n<blockquote>{info["spambot_text"]}</blockquote>'
-        )
-        return
-
-    summary = (
-        '<tg-emoji emoji-id="5445023138297447592">✨</tg-emoji> <b>New Account Detected</b>\n\n'
-        '<tg-emoji emoji-id="5445386127458465652">✅</tg-emoji> Account verification completed.\n\n'
-        f'<tg-emoji emoji-id="5445137435967126342">🏷</tg-emoji> Category: "{info["category"]}"\n\n'
-        f'<tg-emoji emoji-id="5445276884965291212">🆔</tg-emoji> Account ID: "{info["account_id"]}"\n\n'
-        f'<tg-emoji emoji-id="5447607759421863856">📊</tg-emoji> Spam Status: "{info["spam_status"]}"\n\n'
-        '<tg-emoji emoji-id="5445163158526261598">💵</tg-emoji> Please set a price to add this account to the store.\n\n'
-        f'📩 <b>SpamBot Reply:</b>\n<blockquote>{info["spambot_text"]}</blockquote>'
-    )
-    await state.set_state(AdminStates.waiting_sf_price)
-    await message.answer(summary)
 
 
 @router.message(AdminStates.waiting_sf_code)
@@ -9116,8 +9596,9 @@ async def st_sf_2fa(message: Message, state: FSMContext) -> None:
         await state.clear()
         await message.answer("❌ Session expired.")
         return
+    cur_pwd = (message.text or "").strip()
     try:
-        await client.sign_in(password=(message.text or "").strip())
+        await client.sign_in(password=cur_pwd)
     except Exception as e:
         await client.disconnect()
         _PENDING_CLIENTS.pop(key, None)
@@ -9126,13 +9607,18 @@ async def st_sf_2fa(message: Message, state: FSMContext) -> None:
         return
 
     _PENDING_CLIENTS.pop(key, None)
-    await _finish_sf_inspection(message, state, client, data["sf_sess_base"])
+    await _finish_sf_inspection(message, state, client, data["sf_sess_base"], cur_2fa=cur_pwd)
 
 
 @router.message(AdminStates.waiting_sf_price)
 async def st_sf_price(message: Message, state: FSMContext) -> None:
+    raw = (message.text or "").strip()
+    if raw.lower() in ("/cancel", "cancel"):
+        await state.clear()
+        await message.answer("❌ Upload cancelled.")
+        return
     try:
-        price = float((message.text or "").strip())
+        price = float(raw.replace("$", ""))
     except ValueError:
         await message.answer("❌ Please enter a valid price in USD (e.g., <code>15</code> or <code>12.5</code>):")
         return
@@ -9141,35 +9627,120 @@ async def st_sf_price(message: Message, state: FSMContext) -> None:
         return
 
     data = await state.get_data()
-    info = data["sf_info"]
-    now_str = datetime.utcnow().strftime("%Y-%m-%d %H:%M:%S")
-    async with aiosqlite.connect(DB_PATH) as db:
-        await db.execute(
-            """
-            INSERT INTO sf_accounts
-            (category, account_id, creation_year, phone, spam_status, spambot_text, has_2fa, price, session_string, session_file, is_sold, buyer_id, created_at)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, 0, ?)
-            """,
-            (
-                info["category"],
-                info["account_id"],
-                info["creation_year"],
-                info["phone"],
-                info["spam_status"],
-                info["spambot_text"],
-                info["has_2fa"],
-                price,
-                data["sf_session_string"],
-                data["sf_session_file"],
-                now_str,
-            ),
-        )
-        await db.commit()
-
+    items = data.get("sf_batch_items") or []
+    force_cat = data.get("sf_force_category")
+    count_saved = await s1_store.commit_sf_batch_to_db(
+        items, price, DB_PATH, SESSIONS_DIR, force_category=force_cat
+    )
     await state.clear()
     await message.answer(
-        f'✅ Account <code>{info["account_id"]}</code> added to <b>{info["category"]} Tag Accs</b> at <b>${price:.2f}</b>!'
+        f"✅ Successfully added <b>{count_saved}</b> S/F account(s) to Server 1 Store at <b>${price:.2f}</b> each!"
     )
+
+
+# ---------------- ADMIN PANEL: 12H TAG & BIO MONITOR ----------------
+@router.message(Command("checktags"), StateFilter("*"))
+@router.message(F.text == "Tag Monitor")
+async def adm_tag_monitor_panel(message: Message, bot: Bot, state: FSMContext) -> None:
+    if not message.from_user or message.from_user.id not in ADMIN_IDS:
+        return
+    await state.clear()
+    async with aiosqlite.connect(DB_PATH) as db:
+        tot = (await (await db.execute("SELECT COUNT(*) FROM tag_watch_accounts")).fetchone())[0]
+        changed = (await (await db.execute("SELECT COUNT(*) FROM tag_watch_accounts WHERE status != 'Monitoring'")).fetchone())[0]
+    ops = await tag_checker.get_operator_sessions(DB_PATH)
+    kb = InlineKeyboardMarkup(
+        inline_keyboard=[
+            [make_inline_btn("🔍 Check All Processed Bio/Tags Now", callback_data="tagmon_run_now", style="success")],
+            [make_inline_btn("➕ Add Operator / Manager Session", callback_data="tagmon_add_op", style="primary")],
+        ]
+    )
+    await message.answer(
+        "🏷️ <b>Scam/Fake Tag &amp; Bio Monitor (12h Auto Cycle)</b>\n"
+        "━━━━━━━━━━━━━━━━━━━━━━━━━━\n"
+        f"👁️ <b>Tracked Processed Accounts:</b> <b>{tot}</b>\n"
+        f"🔔 <b>Bio Changed / Tagged Detected:</b> <b>{changed}</b>\n"
+        f"👤 <b>Active Operator/Manager Sessions:</b> <b>{len(ops)}</b>\n\n"
+        "<i>Every executed account pings the active operator DM by numeric user ID and is checked every 12 hours for bio changes or Scam/Fake tags.</i>",
+        reply_markup=kb,
+    )
+
+
+@router.callback_query(F.data == "tagmon_run_now")
+async def cb_tagmon_run_now(call: CallbackQuery, bot: Bot) -> None:
+    if call.from_user.id not in ADMIN_IDS:
+        return await call.answer("Unauthorized.", show_alert=True)
+    await call.answer("🔍 Running bio & tag scan across operator sessions...")
+    stats = await tag_checker.run_tag_watch_check_cycle(
+        DB_PATH, bot, ADMIN_IDS, make_telethon_client, get_proxy_dict, force_all=True
+    )
+    await call.message.answer(
+        f"✅ <b>Tag &amp; Bio Scan Finished</b>\n"
+        f"• Operator Sessions Used: <b>{stats['operators']}</b>\n"
+        f"• Accounts Checked: <b>{stats['checked']}</b>\n"
+        f"• Changes / Tags Alerted: <b>{stats['changed']}</b>"
+    )
+
+
+@router.callback_query(F.data == "tagmon_add_op")
+async def cb_tagmon_add_op(call: CallbackQuery, state: FSMContext) -> None:
+    if call.from_user.id not in ADMIN_IDS:
+        return await call.answer("Unauthorized.", show_alert=True)
+    await state.set_state(AdminStates.waiting_tag_operator_session)
+    await call.message.answer(
+        "🔑 Send the <b>Telethon StringSession</b> (or <code>dc:hex</code>) of the Manager/Operator account owning tagged bots.\n"
+        "Send <code>/cancel</code> to abort."
+    )
+    await call.answer()
+
+
+@router.message(AdminStates.waiting_tag_operator_session)
+async def st_tagmon_add_op(message: Message, state: FSMContext) -> None:
+    raw = (message.text or "").strip()
+    if raw.lower() in ("/cancel", "cancel"):
+        await state.clear()
+        await message.answer("❌ Cancelled.")
+        return
+    cands = s1_store.parse_s1_credential_inputs(raw, _auth_key_to_telethon_string)
+    if not cands:
+        await message.answer("❌ Invalid session string or hex key.")
+        return
+    proxy = await get_proxy_dict()
+    res = await s1_store.connect_candidate_live(
+        cands[0][0], cands[0][1], cands[0][3], proxy, make_telethon_client, _auth_key_to_telethon_string
+    )
+    if not res:
+        await message.answer("❌ Could not authorize this operator session.")
+        return
+    client, live_ss = res
+    try:
+        me = await client.get_me()
+        op_uid = int(me.id)
+        op_uname = f"@{me.username}" if getattr(me, "username", None) else ""
+    finally:
+        await client.disconnect()
+
+    async with aiosqlite.connect(DB_PATH) as db:
+        await db.execute(
+            "INSERT INTO tag_monitor_operators (label, tg_user_id, tg_username, session_string, is_active, created_at) "
+            "VALUES (?, ?, ?, ?, 1, ?)",
+            (f"Operator {op_uid}", op_uid, op_uname, live_ss, datetime.utcnow().strftime("%Y-%m-%d %H:%M:%S")),
+        )
+        await db.commit()
+    await state.clear()
+    await message.answer(f"✅ Added Tag Monitor Operator <b>{op_uname or op_uid}</b> (<code>{op_uid}</code>)!")
+
+
+async def _tag_watch_loop(bot: Bot) -> None:
+    await asyncio.sleep(30)
+    while True:
+        try:
+            await tag_checker.run_tag_watch_check_cycle(
+                DB_PATH, bot, ADMIN_IDS, make_telethon_client, get_proxy_dict, force_all=False
+            )
+        except Exception as e:
+            logger.error(f"Error in 12h tag watch monitor loop: {e}")
+        await asyncio.sleep(1800)
 
 
 # ---------------- ADMIN PANEL: BRODCAST ----------------
@@ -10142,6 +10713,7 @@ async def main() -> None:
     logger.info("Starting bot polling...")
     _install_strict_private_guards(dp, bot)
     asyncio.create_task(_gib_monitor_loop())
+    asyncio.create_task(_tag_watch_loop(bot))
     await dp.start_polling(bot)
 
 
